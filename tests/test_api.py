@@ -151,3 +151,73 @@ def test_patch_incident(client):
                      json={"status": "triaged", "verdict": "WATCH"})
     assert p.status_code == 200
     assert p.json()["status"] == "triaged"
+
+
+def test_comments_timeline(client):
+    r = client.post("/v1/incidents", headers=_auth(), json={
+        "title": "db failover", "service": "postgres", "severity": "SEV-2"})
+    iid = r.json()["id"]
+    c = client.post(f"/v1/incidents/{iid}/comments", headers=_auth(),
+                    json={"body": "failover in progress"})
+    assert c.status_code == 201
+    comments = client.get(f"/v1/incidents/{iid}/comments",
+                          headers=_auth()).json()["comments"]
+    assert comments[-1]["body"] == "failover in progress"
+    assert comments[-1]["author"] == "admin"
+
+
+def test_audit_trail(client):
+    client.post("/v1/incidents", headers=_auth(), json={
+        "title": "audit check", "service": "api", "severity": "SEV-3"})
+    r = client.get("/v1/audit", headers=_auth())
+    assert r.status_code == 200
+    actions = [e["action"] for e in r.json()["events"]]
+    assert "incident.create" in actions
+    # viewers cannot read audit
+    assert client.get("/v1/audit").status_code == 401
+
+
+def test_eval_compare_and_postmortem(client):
+    r = client.post("/v1/incidents", headers=_auth(), json={
+        "title": "compare me", "service": "api", "severity": "SEV-3"})
+    iid = r.json()["id"]
+    run = _wait_run(client, iid)
+    assert run["status"] == "completed"
+    # postmortem markdown export
+    pm = client.get(f"/v1/runs/{run['id']}/postmortem.md",
+                    headers=_auth())
+    assert pm.status_code == 200
+    assert "Postmortem" in pm.text and "Verdict" in pm.text
+    # eval auto-gate may still be running; trigger explicitly then compare
+    client.post(f"/v1/runs/{run['id']}/evaluate", headers=_auth())
+    time.sleep(0.3)
+    r2 = client.post("/v1/incidents", headers=_auth(), json={
+        "title": "compare me 2", "service": "api", "severity": "SEV-3"})
+    iid2 = r2.json()["id"]
+    run2 = _wait_run(client, iid2)
+    client.post(f"/v1/runs/{run2['id']}/evaluate", headers=_auth())
+    time.sleep(0.3)
+    cmp_ = client.get(f"/v1/runs/{run['id']}/compare",
+                      params={"with_run": run2["id"]},
+                      headers=_auth()).json()
+    assert cmp_["status"] == "completed"
+    assert cmp_["verdict"] in ("NO_CHANGE", "IMPROVED", "REGRESSED",
+                             "MIXED")
+
+
+def test_request_id_and_rate_limit():
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    app = create_app(Settings(
+        database_path=tmp + "/t.db", bootstrap_admin_key=ADMIN,
+        static_dir="none", rate_limit_per_min=3))
+    with TestClient(app) as c:
+        h = _auth()
+        r1 = c.get("/healthz")
+        assert r1.headers.get("x-request-id")
+        # exempt path doesn't count; hit a v1 endpoint 4x
+        for _ in range(3):
+            assert c.get("/v1/me", headers=h).status_code == 200
+        r = c.get("/v1/me", headers=h)
+        assert r.status_code == 429
+        assert r.headers.get("retry-after")

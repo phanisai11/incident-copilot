@@ -58,6 +58,22 @@ export const api = {
       { method: "POST", body: JSON.stringify(b) }),
   revokeKey: (id: number) =>
     req<{ revoked: number }>(`/v1/keys/${id}`, { method: "DELETE" }),
+  comments: (incidentId: string) =>
+    req<{ comments: import("./types").Comment[] }>(
+      `/v1/incidents/${incidentId}/comments`),
+  addComment: (incidentId: string, body: string) =>
+    req<{ id: number }>(`/v1/incidents/${incidentId}/comments`,
+      { method: "POST", body: JSON.stringify({ body }) }),
+  compareEvals: (runId: string, withRun: string) =>
+    req<import("./types").EvalCompare>(
+      `/v1/runs/${runId}/compare?with_run=${withRun}`),
+  async postmortemText(runId: string): Promise<string> {
+    const res = await fetch(`${BASE}/v1/runs/${runId}/postmortem.md`, {
+      headers: { Authorization: `Bearer ${getKey()}` },
+    });
+    if (!res.ok) throw new Error(`${res.status}`);
+    return res.text();
+  },
 };
 
 export function wsUrl(runId: string, after = 0): string {

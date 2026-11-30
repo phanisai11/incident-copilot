@@ -4,13 +4,15 @@ import AuthGate from "@/components/AuthGate";
 import EventStream from "@/components/EventStream";
 import StatusBadge from "@/components/StatusBadge";
 import { api } from "@/lib/api";
-import type { EvalResult, Incident, Run } from "@/lib/types";
+import Comments from "@/components/Comments";
+import type { EvalCompare, EvalResult, Incident, Run } from "@/lib/types";
 
 function Detail({ id }: { id: string }) {
   const [inc, setInc] = useState<Incident | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [evals, setEvals] = useState<EvalResult[]>([]);
   const [activeRun, setActiveRun] = useState<string | null>(null);
+  const [compare, setCompare] = useState<EvalCompare | null>(null);
   const [err, setErr] = useState("");
 
   const load = useCallback(() => {
@@ -42,6 +44,25 @@ function Detail({ id }: { id: string }) {
 
   const latest = runs[0];
   const nodes = latest?.result?.results ?? [];
+
+  const downloadPostmortem = async () => {
+    if (!latest) return;
+    const text = await api.postmortemText(latest.id);
+    const blob = new Blob([text], { type: "text/markdown" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `postmortem-${latest.id}.md`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const runCompare = async () => {
+    if (runs.length < 2) return;
+    try {
+      setCompare(await api.compareEvals(runs[runs.length - 1].id,
+                                        runs[0].id));
+    } catch { setCompare(null); }
+  };
 
   return (
     <div className="space-y-6">
@@ -82,6 +103,10 @@ function Detail({ id }: { id: string }) {
                     latest.result.results.find((n) => n.node === "scribe")!.output,
                     null, 2)}
                 </pre>)}
+              <button onClick={downloadPostmortem}
+                className="mt-3 text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300">
+                Download postmortem (.md)
+              </button>
             </div>)}
         </div>
         <div className="space-y-4">
@@ -99,7 +124,24 @@ function Detail({ id }: { id: string }) {
                 <span className="text-zinc-300">pass_rate {e.pass_rate}</span>
                 <span className="text-zinc-600 text-xs">{e.dataset}</span>
               </div>))}
+            {runs.length >= 2 && (
+              <button onClick={runCompare}
+                className="mt-2 text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300">
+                Compare latest two runs' evals
+              </button>)}
+            {compare && compare.status === "completed" && (
+              <div className="text-xs text-zinc-400 space-y-1 pt-1">
+                <div>verdict: <span className="text-zinc-200">{compare.verdict}</span>
+                  {" · "}mean Δ {compare.mean_delta}
+                  {" · "}+{compare.improvements}/−{compare.regressions}
+                </div>
+                {compare.case_deltas?.filter(d => d.delta !== 0).map(d => (
+                  <div key={d.case} className="font-mono text-zinc-500">
+                    {d.case}: {d.baseline} → {d.candidate}
+                  </div>))}
+              </div>)}
           </div>
+          <Comments incidentId={id} />
         </div>
       </div>
     </div>

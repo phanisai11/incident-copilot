@@ -83,3 +83,7 @@ class HealthOut(BaseModel):
     status: str = "ok"
     llm: str = ""
     runs_active: int = 0
+
+
+class CommentIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)

@@ -14,6 +14,9 @@ class Settings:
     cors_origins: tuple = ("*",)
     static_dir: str = "web/dist"
     max_concurrent_runs: int = 8
+    webhook_url: str = ""
+    webhook_secret: str = ""
+    rate_limit_per_min: int = 240
 
     @staticmethod
     def from_env() -> "Settings":
@@ -29,4 +32,8 @@ class Settings:
             static_dir=os.environ.get("STATIC_DIR", "web/dist"),
             max_concurrent_runs=int(os.environ.get(
                 "MAX_CONCURRENT_RUNS", "8")),
+            webhook_url=os.environ.get("WEBHOOK_URL", ""),
+            webhook_secret=os.environ.get("WEBHOOK_SECRET", ""),
+            rate_limit_per_min=int(os.environ.get(
+                "RATE_LIMIT_PER_MIN", "240")),
         )

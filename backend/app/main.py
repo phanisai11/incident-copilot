@@ -16,7 +16,7 @@ from typing import Optional
 from fastapi import (Depends, FastAPI, HTTPException, Query, Request,
                      WebSocket, WebSocketDisconnect)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import db as dbmod
@@ -24,8 +24,10 @@ from .auth import Principal, bootstrap, get_settings, hash_key, \
     new_key, require_role
 from .config import Settings
 from .runtime import RunManager
-from .schemas import (HealthOut, IncidentCreate, IncidentOut,
+from .schemas import (CommentIn, HealthOut, IncidentCreate, IncidentOut,
                       IncidentPatch, KeyCreate, KeyCreated, RunOut)
+from .audit import audit, list_audit
+from .evalcompare import compare_runs
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -45,6 +47,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         CORSMiddleware, allow_origins=list(settings.cors_origins),
         allow_credentials=True, allow_methods=["*"],
         allow_headers=["*"])
+    from .middleware import RateLimitMiddleware, RequestIDMiddleware
+    app.add_middleware(RateLimitMiddleware,
+                       per_minute=settings.rate_limit_per_min)
+    app.add_middleware(RequestIDMiddleware)
 
     mgr: RunManager = None  # bound in lifespan
 
@@ -82,6 +88,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 (iid, body.title, body.service, body.severity,
                  body.description, p.name, now, now))
         inc = manager(request).get_incident(iid)
+        audit(settings, p.name, "incident.create", iid,
+              {"title": body.title, "severity": body.severity})
         if body.auto_run:
             run = await manager(request).start_run(iid)
             inc["latest_run_id"] = run["id"]
@@ -116,13 +124,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             args += [dbmod.now(), iid]
             con.execute(f"UPDATE incidents SET {','.join(sets)} WHERE id=?",
                         args)
+        audit(settings, p.name, "incident.patch", iid,
+              {"fields": sorted(body.model_dump(exclude_none=True))})
         return manager(request).get_incident(iid)
 
     @app.post("/v1/incidents/{iid}/runs", status_code=201)
     async def start_run(iid: str, request: Request,
                         p: Principal = Depends(operator)):
         try:
-            return await manager(request).start_run(iid)
+            run = await manager(request).start_run(iid)
+            audit(settings, p.name, "run.start", run["id"],
+                  {"incident_id": iid})
+            return run
         except KeyError:
             raise HTTPException(404, "incident not found")
 
@@ -229,6 +242,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 "INSERT INTO api_keys(user_id,key_hash,key_prefix,label,"
                 "created_at) VALUES(?,?,?,?,?)",
                 (uid, hash_key(raw), raw[:10], body.label, dbmod.now()))
+        audit(settings, p.name, "key.create", raw[:10],
+              {"user": body.user_name, "role": body.role})
         return KeyCreated(user=body.user_name, role=body.role,
                           api_key=raw, key_prefix=raw[:10])
 
@@ -237,7 +252,91 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                    p: Principal = Depends(admin)):
         with dbmod.db(settings.database_path) as con:
             con.execute("UPDATE api_keys SET revoked=1 WHERE id=?", (kid,))
+        audit(settings, p.name, "key.revoke", str(kid))
         return {"revoked": kid}
+
+
+    # -- audit trail (admin/operator) ---------------------------------------------
+    @app.get("/v1/audit")
+    def get_audit(p: Principal = Depends(operator),
+                  limit: int = Query(200, le=1000),
+                  actor: Optional[str] = Query(None)):
+        return {"events": list_audit(settings, limit, actor)}
+
+    # -- incident comments (timeline) ----------------------------------------------
+    @app.get("/v1/incidents/{iid}/comments")
+    def list_comments(iid: str, request: Request,
+                      p: Principal = Depends(viewer)):
+        if not manager(request).get_incident(iid):
+            raise HTTPException(404, "incident not found")
+        with dbmod.db(settings.database_path) as con:
+            rows = con.execute(
+                "SELECT * FROM comments WHERE incident_id=? "
+                "ORDER BY id", (iid,)).fetchall()
+        return {"comments": [
+            {"id": r["id"], "author": r["author"], "body": r["body"],
+             "created_at": r["created_at"]} for r in rows]}
+
+    @app.post("/v1/incidents/{iid}/comments", status_code=201)
+    def add_comment(iid: str, body: CommentIn, request: Request,
+                    p: Principal = Depends(operator)):
+        if not manager(request).get_incident(iid):
+            raise HTTPException(404, "incident not found")
+        with dbmod.db(settings.database_path) as con:
+            cur = con.execute(
+                "INSERT INTO comments(incident_id,author,body,created_at)"
+                " VALUES(?,?,?,?)",
+                (iid, p.name, body.body, dbmod.now()))
+            cid = cur.lastrowid
+        audit(settings, p.name, "comment.add", iid,
+              {"comment_id": cid})
+        return {"id": cid, "author": p.name, "body": body.body}
+
+    # -- cross-run eval comparison ---------------------------------------------------
+    @app.get("/v1/runs/{rid}/compare")
+    def compare_run(rid: str, with_run: str = Query(...),
+                    p: Principal = Depends(viewer)):
+        return compare_runs(settings.database_path, rid, with_run)
+
+    # -- postmortem export ------------------------------------------------------------
+    @app.get("/v1/runs/{rid}/postmortem.md")
+    def postmortem_md(rid: str, request: Request,
+                      p: Principal = Depends(viewer)):
+        run = manager(request).get_run(rid)
+        if not run:
+            raise HTTPException(404, "run not found")
+        nodes = {r.get("node"): r.get("output") or {}
+                 for r in (run.get("result") or {}).get("results", [])}
+        inc = manager(request).get_incident(run["incident_id"]) or {}
+        dec = nodes.get("decider", {})
+        scout = nodes.get("scout", {})
+        analyst = nodes.get("analyst", {})
+        scribe = nodes.get("scribe", {})
+        lines = [f"# Postmortem — {inc.get('title', run['incident_id'])}",
+                 "",
+                 f"- **Incident:** {run['incident_id']}",
+                 f"- **Service:** {inc.get('service', 'n/a')}",
+                 f"- **Severity:** {inc.get('severity', 'n/a')}",
+                 f"- **Verdict:** {dec.get('verdict', 'n/a')}",
+                 f"- **Run:** {rid} ({run.get('status')})", ""]
+        if scout:
+            lines += ["## Signals", ""]
+            for sig in scout.get("signals", []) or []:
+                lines.append(f"- {sig}")
+            lines.append("")
+        if analyst:
+            lines += ["## Analysis", "", str(analyst.get("summary",
+                     analyst.get("analysis", ""))), ""]
+        if dec:
+            lines += ["## Decision", "", str(dec.get("rationale",
+                     dec.get("reason", ""))), ""]
+        if scribe.get("sections"):
+            lines += ["## Postmortem Sections", ""]
+            lines += [f"- {x}" for x in scribe["sections"]]
+            lines.append("")
+        lines += ["---", "_Generated by incident-copilot_"]
+        return PlainTextResponse("\n".join(lines),
+                                 media_type="text/markdown")
 
     # -- static SPA ---------------------------------------------------------------------
     static = Path(settings.static_dir)

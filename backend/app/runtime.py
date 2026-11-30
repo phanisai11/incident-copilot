@@ -113,6 +113,10 @@ class RunManager:
                 "UPDATE incidents SET status='investigating',"
                 " updated_at=? WHERE id=?", (dbmod.now(), incident_id))
         self._emit_queued(rid, incident_id)
+        from .audit import audit
+        audit(self.settings, actor=inc.get("created_by", "system"),
+              action="run.start", target=rid,
+              detail={"incident_id": incident_id, "kind": kind})
         asyncio.create_task(self._execute(rid, incident_id, inc))
         return self.get_run(rid)
 
@@ -174,6 +178,11 @@ class RunManager:
                 con.execute(
                     "UPDATE incidents SET verdict=?, updated_at=?"
                     " WHERE id=?", (verdict, dbmod.now(), incident_id))
+                from .audit import audit
+                audit(self.settings, actor="agent-runtime",
+                      action="run.verdict", target=rid,
+                      detail={"incident_id": incident_id,
+                              "verdict": verdict})
             if status == "completed" and verdict == "ESCALATE":
                 con.execute(
                     "UPDATE incidents SET status='escalated',"
@@ -200,6 +209,23 @@ class RunManager:
                 asyncio.ensure_future(self._eval_bg(rid))
             except RuntimeError:
                 pass
+        if verdict == "ESCALATE":
+            self._notify_escalation(incident_id, rid, verdict)
+
+    def _notify_escalation(self, incident_id: str, rid: str,
+                           verdict: str) -> None:
+        """Best-effort webhook — never blocks or fails the run."""
+        try:
+            inc = self.get_incident(incident_id) or {}
+            run = self.get_run(rid) or {}
+            from .audit import notify_escalation
+            ok = notify_escalation(self.settings, inc, run, verdict)
+            from .audit import audit
+            audit(self.settings, actor="webhook",
+                  action="escalation.notify", target=rid,
+                  detail={"delivered": ok})
+        except Exception:
+            pass
 
     async def _eval_bg(self, rid: str) -> None:
         from .evalgate import evaluate_run

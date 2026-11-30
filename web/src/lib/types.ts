@@ -27,3 +27,18 @@ export interface ApiKey {
   created_at: number; user: string; role: string;
 }
 export interface Me { user: string; role: string }
+
+export interface Comment {
+  id: number; author: string; body: string; created_at: number;
+}
+export interface EvalCompare {
+  status: string;
+  baseline?: { run_id: string; pass_rate: number;
+               mean_score: number; verdict: string };
+  candidate?: { run_id: string; pass_rate: number;
+                mean_score: number; verdict: string };
+  mean_delta?: number; improvements?: number; regressions?: number;
+  verdict?: string;
+  case_deltas?: { case: string; baseline: number;
+                  candidate: number; delta: number }[];
+}
