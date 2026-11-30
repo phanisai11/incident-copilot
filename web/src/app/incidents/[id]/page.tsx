@@ -3,9 +3,83 @@ import { use, useCallback, useEffect, useState } from "react";
 import AuthGate from "@/components/AuthGate";
 import EventStream from "@/components/EventStream";
 import StatusBadge from "@/components/StatusBadge";
-import { api } from "@/lib/api";
 import Comments from "@/components/Comments";
+import { api } from "@/lib/api";
 import type { EvalCompare, EvalResult, Incident, Run } from "@/lib/types";
+
+const NODE_ORDER = ["scout", "analyst", "decider", "escalation_officer",
+                    "planner", "scribe"];
+const NODE_LABEL: Record<string, string> = {
+  scout: "Scout", analyst: "Analyst", decider: "Decider",
+  escalation_officer: "Escalation", planner: "Planner", scribe: "Scribe",
+};
+
+function GraphPipeline({ run }: { run: Run | undefined }) {
+  const results = run?.result?.results ?? [];
+  const byNode = new Map(results.map((r) => [r.node, r]));
+  const done = new Set(results.filter((r) => r.status === "completed")
+    .map((r) => r.node));
+  return (
+    <div className="bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-5">
+      <div className="flex items-center justify-between mb-5">
+        <h3 className="text-sm font-medium text-zinc-300">Agent graph</h3>
+        {run && <StatusBadge value={run.status} />}
+      </div>
+      <div className="flex items-stretch gap-0 overflow-x-auto scroll-slim">
+        {NODE_ORDER.map((nid, idx) => {
+          const r = byNode.get(nid);
+          const state = r?.status === "completed" ? "done"
+            : r?.status === "failed" ? "failed"
+            : done.has(nid) || results.length ? "pending" : "idle";
+          const isActive = r && r.status !== "completed" &&
+            r.status !== "failed";
+          return (
+            <div key={nid} className="flex items-center shrink-0">
+              <div className={`w-28 rounded-xl border px-3 py-2.5 text-center
+                transition ${state === "done"
+                  ? "border-emerald-500/40 bg-emerald-500/10"
+                  : state === "failed"
+                  ? "border-red-500/40 bg-red-500/10"
+                  : isActive
+                  ? "border-sky-500/50 bg-sky-500/10"
+                  : "border-zinc-800 bg-zinc-900/50"}`}>
+                <div className={`text-[10px] font-semibold uppercase
+                  tracking-wider ${state === "done" ? "text-emerald-300"
+                    : state === "failed" ? "text-red-300"
+                    : isActive ? "text-sky-300" : "text-zinc-600"}`}>
+                  {NODE_LABEL[nid]}</div>
+                <div className={`mt-1 text-[10px] ${state === "done"
+                  ? "text-emerald-500/80" : state === "failed"
+                  ? "text-red-400" : "text-zinc-600"}`}>
+                  {state === "done" ? "complete"
+                    : state === "failed" ? "failed"
+                    : isActive ? "running" : "waiting"}</div>
+              </div>
+              {idx < NODE_ORDER.length - 1 && (
+                <div className={`w-6 h-px mx-1 ${done.has(nid)
+                  ? "bg-emerald-500/50" : "bg-zinc-800"}`} />)}
+            </div>);
+        })}
+      </div>
+      {results.length > 0 && (
+        <div className="mt-5 space-y-2">
+          {results.map((n) => (
+            <details key={n.node} className="group">
+              <summary className="flex items-center gap-2 text-xs
+                cursor-pointer text-zinc-400 hover:text-zinc-200
+                select-none">
+                <StatusBadge value={n.status} />
+                <span className="font-mono text-zinc-300">{n.agent}</span>
+                <span className="text-zinc-600 truncate">{n.reason ?? ""}</span>
+              </summary>
+              {n.output && (
+                <pre className="mt-2 ml-2 text-[11px] text-zinc-500
+                  bg-zinc-950 rounded-lg p-3 overflow-x-auto scroll-slim">
+                  {JSON.stringify(n.output, null, 2)}</pre>)}
+            </details>))}
+        </div>)}
+    </div>);
+}
 
 function Detail({ id }: { id: string }) {
   const [inc, setInc] = useState<Incident | null>(null);
@@ -22,15 +96,16 @@ function Detail({ id }: { id: string }) {
       setActiveRun((cur) => cur ?? rs[0]?.id ?? null);
     }).catch(() => {});
     api.evals().then((es) => {
-      const mine = new Set(runs.map((r) => r.id));
-      setEvals(es.filter((e) => mine.has(e.run_id)));
+      api.runs(id).then((rs) => {
+        const mine = new Set(rs.map((r) => r.id));
+        setEvals(es.filter((e) => mine.has(e.run_id)));
+      }).catch(() => {});
     }).catch(() => {});
-  }, [id, runs]);
+  }, [id]);
 
   useEffect(() => {
     load();
     const t = setInterval(() => {
-      // poll while any run is active
       api.runs(id).then((rs) => {
         setRuns(rs);
         if (rs.some((r) => ["queued", "running"].includes(r.status))) load();
@@ -40,10 +115,15 @@ function Detail({ id }: { id: string }) {
   }, [id, load]);
 
   if (err) return <p className="text-red-400">{err}</p>;
-  if (!inc) return <p className="text-zinc-500">loading…</p>;
+  if (!inc) return (
+    <div className="flex items-center gap-3 text-zinc-500 text-sm py-20
+      justify-center">
+      <span className="w-2 h-2 rounded-full bg-indigo-400 pulse-dot" />
+      loading incident…
+    </div>);
 
   const latest = runs[0];
-  const nodes = latest?.result?.results ?? [];
+  const sev = inc.severity;
 
   const downloadPostmortem = async () => {
     if (!latest) return;
@@ -67,85 +147,119 @@ function Detail({ id }: { id: string }) {
   return (
     <div className="space-y-6">
       <div>
-        <a href="/" className="text-sm text-zinc-500 hover:text-zinc-300">← incidents</a>
-        <div className="flex items-center gap-3 mt-2">
-          <h1 className="text-2xl font-semibold text-zinc-100">{inc.title}</h1>
+        <a href="/" className="text-sm text-zinc-500 hover:text-zinc-300
+          transition">← all incidents</a>
+        <div className="flex items-center gap-3 mt-3 flex-wrap">
+          <h1 className="text-2xl font-semibold tracking-tight
+            text-zinc-100">{inc.title}</h1>
           <StatusBadge value={inc.status} />
-          {inc.verdict && <StatusBadge value={inc.verdict === "ESCALATE" ? "escalated" : inc.verdict} />}
+          {inc.verdict &&
+            <StatusBadge value={inc.verdict === "ESCALATE"
+              ? "escalated" : inc.verdict} />}
         </div>
-        <p className="text-sm text-zinc-500 mt-1">
-          {inc.service} · {inc.severity} · {inc.description}</p>
+        <div className="flex items-center gap-4 mt-2 text-sm
+          text-zinc-500 flex-wrap">
+          <span className="font-mono text-xs bg-zinc-900 border
+            border-zinc-800 rounded-md px-2 py-0.5 text-zinc-400">
+            {inc.service}</span>
+          <span className={`text-xs font-semibold ${sev === "SEV-1"
+            ? "text-red-400" : sev === "SEV-2" ? "text-orange-400"
+            : sev === "SEV-3" ? "text-amber-300" : "text-zinc-400"}`}>
+            {sev}</span>
+          <span>{inc.description}</span>
+          <span className="text-xs text-zinc-600">
+            opened {new Date(inc.created_at * 1000).toLocaleString()}</span>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="space-y-4">
-          <h2 className="font-medium text-zinc-200">Agent graph</h2>
-          <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
-            {nodes.length === 0 &&
-              <p className="text-sm text-zinc-600">no completed run yet</p>}
-            {nodes.map((n) => (
-              <div key={n.node} className="flex items-center gap-3 text-sm">
-                <StatusBadge value={n.status} />
-                <span className="text-zinc-300 font-mono">{n.agent}</span>
-                <span className="text-zinc-600 truncate text-xs">
-                  {n.reason ?? ""}</span>
-              </div>))}
-          </div>
+      <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
+        <div className="xl:col-span-3 space-y-6">
+          <GraphPipeline run={latest} />
+
           {latest && (
-            <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
-              <div className="flex items-center justify-between mb-2">
-                <h3 className="text-sm font-medium text-zinc-300">Run {latest.id}</h3>
-                <StatusBadge value={latest.status} />
+            <div className="bg-zinc-900/70 border border-zinc-800/80
+              rounded-2xl p-5">
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-medium text-zinc-300">
+                    Latest run</h3>
+                  <span className="font-mono text-xs text-zinc-600">
+                    {latest.id}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <StatusBadge value={latest.status} />
+                  <button onClick={downloadPostmortem}
+                    className="text-xs px-3 py-1.5 bg-zinc-800
+                      hover:bg-zinc-700 border border-zinc-700/60
+                      rounded-lg text-zinc-300 transition">
+                    Postmortem ↓</button>
+                </div>
               </div>
-              {latest.result?.results?.find((n) => n.node === "scribe")?.output && (
-                <pre className="text-xs text-zinc-400 bg-zinc-950 rounded p-3 overflow-x-auto">
-                  {JSON.stringify(
-                    latest.result.results.find((n) => n.node === "scribe")!.output,
-                    null, 2)}
-                </pre>)}
-              <button onClick={downloadPostmortem}
-                className="mt-3 text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300">
-                Download postmortem (.md)
-              </button>
+              {latest.error &&
+                <p className="text-xs text-red-400 font-mono">
+                  {latest.error}</p>}
             </div>)}
         </div>
-        <div className="space-y-4">
-          <h2 className="font-medium text-zinc-200">Live event stream</h2>
-          {activeRun
-            ? <EventStream runId={activeRun} />
-            : <p className="text-sm text-zinc-600">no run selected</p>}
-          <h2 className="font-medium text-zinc-200 pt-2">Eval gate</h2>
-          <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
+
+        <div className="xl:col-span-2 space-y-6">
+          <div>
+            <h2 className="text-sm font-medium text-zinc-300 mb-3">
+              Live event stream</h2>
+            {activeRun
+              ? <EventStream runId={activeRun} />
+              : <div className="bg-zinc-900/60 border border-zinc-800/80
+                  rounded-2xl p-6 text-sm text-zinc-600 text-center">
+                  no run selected</div>}
+          </div>
+
+          <div className="bg-zinc-900/70 border border-zinc-800/80
+            rounded-2xl p-5">
+            <h3 className="text-sm font-medium text-zinc-300 mb-3">
+              Eval gate</h3>
             {evals.length === 0 &&
-              <p className="text-sm text-zinc-600">evaluations appear after a run completes</p>}
-            {evals.map((e) => (
-              <div key={e.id} className="flex items-center gap-3 text-sm">
-                <StatusBadge value={e.verdict} />
-                <span className="text-zinc-300">pass_rate {e.pass_rate}</span>
-                <span className="text-zinc-600 text-xs">{e.dataset}</span>
-              </div>))}
+              <p className="text-xs text-zinc-600">
+                evaluations appear after a run completes</p>}
+            <div className="space-y-2">
+              {evals.map((e) => (
+                <div key={e.id} className="flex items-center gap-3 text-sm">
+                  <StatusBadge value={e.verdict} />
+                  <span className="text-zinc-300 tabular-nums">
+                    {Math.round(e.pass_rate * 100)}%</span>
+                  <span className="text-zinc-600 text-xs font-mono">
+                    {e.dataset}</span>
+                </div>))}
+            </div>
             {runs.length >= 2 && (
               <button onClick={runCompare}
-                className="mt-2 text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300">
-                Compare latest two runs' evals
-              </button>)}
+                className="mt-3 text-xs px-3 py-1.5 bg-zinc-800
+                  hover:bg-zinc-700 border border-zinc-700/60 rounded-lg
+                  text-zinc-300 transition">
+                Compare latest two runs</button>)}
             {compare && compare.status === "completed" && (
-              <div className="text-xs text-zinc-400 space-y-1 pt-1">
-                <div>verdict: <span className="text-zinc-200">{compare.verdict}</span>
-                  {" · "}mean Δ {compare.mean_delta}
-                  {" · "}+{compare.improvements}/−{compare.regressions}
+              <div className="mt-3 text-xs space-y-1.5 pt-3
+                border-t border-zinc-800">
+                <div className="flex items-center gap-2">
+                  <StatusBadge value={compare.verdict ?? ""} />
+                  <span className="text-zinc-400">
+                    mean Δ {compare.mean_delta}
+                    {" · "}+{compare.improvements}/−{compare.regressions}
+                  </span>
                 </div>
-                {compare.case_deltas?.filter(d => d.delta !== 0).map(d => (
-                  <div key={d.case} className="font-mono text-zinc-500">
-                    {d.case}: {d.baseline} → {d.candidate}
-                  </div>))}
+                {compare.case_deltas?.filter((d) => d.delta !== 0)
+                  .map((d) => (
+                    <div key={d.case}
+                      className="font-mono text-zinc-500 flex
+                        justify-between">
+                      <span>{d.case}</span>
+                      <span>{d.baseline} → {d.candidate}</span>
+                    </div>))}
               </div>)}
           </div>
+
           <Comments incidentId={id} />
         </div>
       </div>
-    </div>
-  );
+    </div>);
 }
 
 export default function Page({ params }: { params: Promise<{ id: string }> }) {

@@ -27,27 +27,30 @@ function Keys() {
 
   return (
     <div className="space-y-6 max-w-3xl">
-      <h1 className="text-2xl font-semibold text-zinc-100">API Keys</h1>
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">API Keys</h1>
+        <p className="text-sm text-zinc-500 mt-1">Issue and revoke access credentials</p>
+      </div>
       {created && (
-        <div className="bg-emerald-950/50 border border-emerald-800 rounded-xl p-4">
+        <div className="bg-emerald-500/5 border border-emerald-500/30 rounded-2xl p-5">
           <p className="text-sm text-emerald-300">Key created — copy now, it won't be shown again:</p>
           <code className="block mt-2 text-emerald-200 break-all">{created}</code>
           <button onClick={() => { setKey(created); location.href = "/"; }}
             className="mt-2 text-xs bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1 rounded">
             use this key</button>
         </div>)}
-      <form onSubmit={submit} className="bg-zinc-900 border border-zinc-800 rounded-xl p-5 flex gap-3 items-end">
+      <form onSubmit={submit} className="bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-5 flex gap-3 items-end">
         <div className="flex-1">
           <label className="text-xs text-zinc-500">User</label>
           <input required value={form.user_name}
             onChange={(e) => setForm({ ...form, user_name: e.target.value })}
-            className="w-full mt-1 bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm" />
+            className="w-full mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500 transition" />
         </div>
         <div>
           <label className="text-xs text-zinc-500">Role</label>
           <select value={form.role}
             onChange={(e) => setForm({ ...form, role: e.target.value })}
-            className="mt-1 bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm">
+            className="mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500 transition">
             {["viewer", "operator", "admin"].map((r) => <option key={r}>{r}</option>)}
           </select>
         </div>
@@ -55,7 +58,7 @@ function Keys() {
           <label className="text-xs text-zinc-500">Label</label>
           <input value={form.label}
             onChange={(e) => setForm({ ...form, label: e.target.value })}
-            className="w-full mt-1 bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-sm" />
+            className="w-full mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500 transition" />
         </div>
         <button className="bg-indigo-600 hover:bg-indigo-500 text-white text-sm px-4 py-2 rounded-lg">Create</button>
       </form>
