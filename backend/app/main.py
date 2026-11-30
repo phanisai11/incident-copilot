@@ -1,0 +1,258 @@
+"""incident-copilot API — FastAPI surface.
+
+REST: incidents CRUD, run control, event replay, eval results, API-key
+management. WS: /v1/ws/runs/{id}?after=N live event stream with durable
+resume. Static: serves the built React SPA when web/dist exists.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import (Depends, FastAPI, HTTPException, Query, Request,
+                     WebSocket, WebSocketDisconnect)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import db as dbmod
+from .auth import Principal, bootstrap, get_settings, hash_key, \
+    new_key, require_role
+from .config import Settings
+from .runtime import RunManager
+from .schemas import (HealthOut, IncidentCreate, IncidentOut,
+                      IncidentPatch, KeyCreate, KeyCreated, RunOut)
+
+
+def create_app(settings: Optional[Settings] = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        bootstrap_key = bootstrap(settings)
+        app.state.manager = RunManager(settings)
+        app.state.settings = settings
+        yield
+
+    app = FastAPI(title="incident-copilot", version="1.0.0",
+                  lifespan=lifespan)
+    app.state.settings = settings
+    app.add_middleware(
+        CORSMiddleware, allow_origins=list(settings.cors_origins),
+        allow_credentials=True, allow_methods=["*"],
+        allow_headers=["*"])
+
+    mgr: RunManager = None  # bound in lifespan
+
+    def manager(request: Request) -> RunManager:
+        return request.app.state.manager
+
+    viewer = require_role("viewer")
+    operator = require_role("operator")
+    admin = require_role("admin")
+
+    # -- health -----------------------------------------------------------------
+    @app.get("/healthz", response_model=HealthOut)
+    def health(request: Request):
+        m = request.app.state.manager
+        return HealthOut(llm=settings.llm_provider or "demo-rules",
+                         runs_active=sum(
+                             1 for s in m._subs.values() if s))
+
+    # -- incidents ---------------------------------------------------------------
+    @app.get("/v1/incidents")
+    def list_incidents(request: Request, p: Principal = Depends(viewer),
+                       status: Optional[str] = Query(None)):
+        return manager(request).list_incidents(status)
+
+    @app.post("/v1/incidents", status_code=201)
+    async def create_incident(body: IncidentCreate, request: Request,
+                              p: Principal = Depends(operator)):
+        iid = "inc-" + uuid.uuid4().hex[:10]
+        now = dbmod.now()
+        with dbmod.db(settings.database_path) as con:
+            con.execute(
+                "INSERT INTO incidents(id,title,service,severity,"
+                "description,status,created_by,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,'new',?,?,?)",
+                (iid, body.title, body.service, body.severity,
+                 body.description, p.name, now, now))
+        inc = manager(request).get_incident(iid)
+        if body.auto_run:
+            run = await manager(request).start_run(iid)
+            inc["latest_run_id"] = run["id"]
+        return inc
+
+    @app.get("/v1/incidents/{iid}")
+    def get_incident(iid: str, request: Request,
+                     p: Principal = Depends(viewer)):
+        inc = manager(request).get_incident(iid)
+        if not inc:
+            raise HTTPException(404, "incident not found")
+        return inc
+
+    @app.patch("/v1/incidents/{iid}")
+    def patch_incident(iid: str, body: IncidentPatch, request: Request,
+                       p: Principal = Depends(operator)):
+        with dbmod.db(settings.database_path) as con:
+            cur = con.execute("SELECT id FROM incidents WHERE id=?",
+                              (iid,))
+            if not cur.fetchone():
+                raise HTTPException(404, "incident not found")
+            sets, args = [], []
+            if body.status:
+                sets.append("status=?")
+                args.append(body.status)
+            if body.verdict is not None:
+                sets.append("verdict=?")
+                args.append(body.verdict)
+            if not sets:
+                raise HTTPException(400, "nothing to update")
+            sets.append("updated_at=?")
+            args += [dbmod.now(), iid]
+            con.execute(f"UPDATE incidents SET {','.join(sets)} WHERE id=?",
+                        args)
+        return manager(request).get_incident(iid)
+
+    @app.post("/v1/incidents/{iid}/runs", status_code=201)
+    async def start_run(iid: str, request: Request,
+                        p: Principal = Depends(operator)):
+        try:
+            return await manager(request).start_run(iid)
+        except KeyError:
+            raise HTTPException(404, "incident not found")
+
+    # -- runs + events --------------------------------------------------------------
+    @app.get("/v1/runs")
+    def list_runs(request: Request, p: Principal = Depends(viewer),
+                  incident_id: Optional[str] = Query(None)):
+        return manager(request).list_runs(incident_id)
+
+    @app.get("/v1/runs/{rid}")
+    def get_run(rid: str, request: Request,
+                p: Principal = Depends(viewer)):
+        run = manager(request).get_run(rid)
+        if not run:
+            raise HTTPException(404, "run not found")
+        return run
+
+    @app.get("/v1/runs/{rid}/events")
+    def run_events(rid: str, request: Request,
+                   p: Principal = Depends(viewer),
+                   after: int = Query(0), limit: int = Query(500)):
+        return manager(request).events_after(rid, after, limit)
+
+    @app.post("/v1/runs/{rid}/evaluate")
+    def evaluate(rid: str, request: Request,
+                 p: Principal = Depends(operator)):
+        from .evalgate import evaluate_run
+        return evaluate_run(manager(request), rid)
+
+    # -- eval results -----------------------------------------------------------------
+    @app.get("/v1/evals")
+    def eval_results(request: Request, p: Principal = Depends(viewer),
+                     run_id: Optional[str] = Query(None)):
+        from .evalgate import list_eval_results
+        return list_eval_results(manager(request), run_id)
+
+    # -- websocket ---------------------------------------------------------------------
+    @app.websocket("/v1/ws/runs/{rid}")
+    async def ws_run(websocket: WebSocket, rid: str,
+                     after: int = Query(0)):
+        # WS auth: ?key= or Authorization header (browsers can't set
+        # headers on WS — key via query param)
+        settings = websocket.app.state.settings
+        raw = websocket.query_params.get("key") or ""
+        auth = websocket.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            raw = auth[7:].strip()
+        with dbmod.db(settings.database_path) as con:
+            row = con.execute(
+                "SELECT u.role FROM api_keys k JOIN users u"
+                " ON u.id=k.user_id WHERE k.key_hash=? AND k.revoked=0",
+                (hash_key(raw),)).fetchone() if raw else None
+        if not row:
+            await websocket.close(code=4001)
+            return
+        await websocket.accept()
+        m = websocket.app.state.manager
+        q = await m.subscribe(rid, after)
+        try:
+            while True:
+                msg = await q.get()
+                await websocket.send_text(msg)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        finally:
+            m.unsubscribe(rid, q)
+
+    # -- api key management (admin) ------------------------------------------------------
+    @app.get("/v1/me")
+    def me(p: Principal = Depends(viewer)):
+        return {"user": p.name, "role": p.role}
+
+    @app.get("/v1/keys")
+    def list_keys(request: Request, p: Principal = Depends(admin)):
+        with dbmod.db(settings.database_path) as con:
+            rows = con.execute(
+                """SELECT k.id,k.key_prefix,k.label,k.revoked,k.created_at,
+                          u.name AS user, u.role
+                   FROM api_keys k JOIN users u ON u.id=k.user_id
+                   ORDER BY k.created_at DESC""").fetchall()
+            return [dict(r) for r in rows]
+
+    @app.post("/v1/keys", status_code=201)
+    def create_key(body: KeyCreate, request: Request,
+                   p: Principal = Depends(admin)):
+        if body.role not in ("admin", "operator", "viewer"):
+            raise HTTPException(400, "invalid role")
+        raw = new_key()
+        with dbmod.db(settings.database_path) as con:
+            row = con.execute("SELECT id FROM users WHERE name=?",
+                              (body.user_name,)).fetchone()
+            if row:
+                uid = row["id"]
+                con.execute("UPDATE users SET role=? WHERE id=?",
+                            (body.role, uid))
+            else:
+                con.execute(
+                    "INSERT INTO users(name,role,created_at)"
+                    " VALUES(?,?,?)",
+                    (body.user_name, body.role, dbmod.now()))
+                uid = con.execute(
+                    "SELECT last_insert_rowid()").fetchone()[0]
+            con.execute(
+                "INSERT INTO api_keys(user_id,key_hash,key_prefix,label,"
+                "created_at) VALUES(?,?,?,?,?)",
+                (uid, hash_key(raw), raw[:10], body.label, dbmod.now()))
+        return KeyCreated(user=body.user_name, role=body.role,
+                          api_key=raw, key_prefix=raw[:10])
+
+    @app.delete("/v1/keys/{kid}")
+    def revoke_key(kid: int, request: Request,
+                   p: Principal = Depends(admin)):
+        with dbmod.db(settings.database_path) as con:
+            con.execute("UPDATE api_keys SET revoked=1 WHERE id=?", (kid,))
+        return {"revoked": kid}
+
+    # -- static SPA ---------------------------------------------------------------------
+    static = Path(settings.static_dir)
+    if static.exists():
+        app.mount("/assets", StaticFiles(directory=static / "assets"),
+                  name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa(full_path: str):
+            f = static / full_path
+            if full_path and f.is_file():
+                return FileResponse(f)
+            return FileResponse(static / "index.html")
+
+    return app
+
+
+app = create_app()

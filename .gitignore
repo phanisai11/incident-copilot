@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.next/
+out/
+runs/
+quarantine/
+state/
+data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+.env*.local

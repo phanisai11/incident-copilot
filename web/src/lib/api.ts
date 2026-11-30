@@ -1,0 +1,73 @@
+const KEY = "icp_api_key";
+// empty string = same-origin (production behind ALB path routing);
+// set NEXT_PUBLIC_API_URL=http://localhost:8000 for local dev/direct API
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
+const BASE = API_URL || "";
+
+export function getKey(): string {
+  if (typeof window === "undefined") return "";
+  return localStorage.getItem(KEY) ?? "";
+}
+export function setKey(k: string) {
+  localStorage.setItem(KEY, k);
+}
+export function clearKey() { localStorage.removeItem(KEY); }
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${getKey()}`,
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (res.status === 401) {
+    clearKey();
+    window.dispatchEvent(new Event("icp:unauthorized"));
+    throw new Error("unauthorized");
+  }
+  if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  me: () => req<import("./types").Me>("/v1/me"),
+  incidents: (status?: string) =>
+    req<import("./types").Incident[]>(
+      `/v1/incidents${status ? `?status=${status}` : ""}`),
+  incident: (id: string) =>
+    req<import("./types").Incident>(`/v1/incidents/${id}`),
+  createIncident: (b: { title: string; service: string;
+                         severity: string; description?: string }) =>
+    req<import("./types").Incident>("/v1/incidents",
+      { method: "POST", body: JSON.stringify(b) }),
+  runs: (incidentId?: string) =>
+    req<import("./types").Run[]>(
+      `/v1/runs${incidentId ? `?incident_id=${incidentId}` : ""}`),
+  run: (id: string) => req<import("./types").Run>(`/v1/runs/${id}`),
+  events: (runId: string, after = 0) =>
+    req<import("./types").RunEvent[]>(
+      `/v1/runs/${runId}/events?after=${after}&limit=500`),
+  evals: (runId?: string) =>
+    req<import("./types").EvalResult[]>(
+      `/v1/evals${runId ? `?run_id=${runId}` : ""}`),
+  keys: () => req<import("./types").ApiKey[]>("/v1/keys"),
+  createKey: (b: { user_name: string; role: string; label?: string }) =>
+    req<{ api_key: string }>("/v1/keys",
+      { method: "POST", body: JSON.stringify(b) }),
+  revokeKey: (id: number) =>
+    req<{ revoked: number }>(`/v1/keys/${id}`, { method: "DELETE" }),
+};
+
+export function wsUrl(runId: string, after = 0): string {
+  let base: string;
+  if (API_URL) {
+    base = API_URL.replace(/^http/, "ws");
+  } else if (typeof window !== "undefined") {
+    base = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`;
+  } else {
+    base = "ws://localhost:8000";
+  }
+  return `${base}/v1/ws/runs/${runId}?key=${encodeURIComponent(getKey())}&after=${after}`;
+}
