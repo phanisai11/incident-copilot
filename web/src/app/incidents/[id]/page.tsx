@@ -13,6 +13,7 @@ import {
 import AuthGate from "@/components/AuthGate";
 import EventStream from "@/components/EventStream";
 import Comments from "@/components/Comments";
+import EvidencePanel from "@/components/EvidencePanel";
 import { StatusChip, SevChip } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { EvalCompare, EvalResult, Incident, Run } from "@/lib/types";
@@ -133,6 +134,126 @@ function GraphPipeline({ run }: { run: Run | undefined }) {
                   </AccordionDetails>)}
               </Accordion>))}
           </Box>)}
+      </CardContent>
+    </Card>);
+}
+
+function AnalysisCard({ run }: { run: Run | undefined }) {
+  const scribe = run?.result?.results?.find((r) =>
+    r.node === "scribe" && r.status === "completed")?.output;
+  const pm = (scribe?.postmortem ?? null) as Record<string, unknown> | null;
+  const res = (scribe?.resolution ?? null) as Record<string, unknown> | null;
+  if (!pm) return null;
+
+  const timeline = (pm.timeline ?? []) as { ts: string; event: string }[];
+  const impact = (pm.impact ?? {}) as Record<string, unknown>;
+  const rc = (pm.root_cause ?? {}) as Record<string, unknown>;
+  const items = (pm.action_items ?? []) as { action: string;
+    owner: string; rationale: string }[];
+
+  return (
+    <Card>
+      <CardContent sx={{ p: "18px 20px !important" }}>
+        <Box sx={{ display: "flex", alignItems: "center",
+          justifyContent: "space-between", mb: 2 }}>
+          <Typography variant="subtitle2" sx={{ fontWeight: 700,
+            fontSize: 13 }}>Analysis &amp; resolution</Typography>
+          {res?.verdict != null &&
+            <StatusChip value={String(res.verdict)} />}
+        </Box>
+
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2,
+          fontSize: 12.5, lineHeight: 1.6 }}>
+          {String(pm.summary ?? "")}</Typography>
+
+        {res && (
+          <Box sx={{ border: "1px solid rgba(56,189,248,0.25)",
+            bgcolor: "rgba(56,189,248,0.06)", borderRadius: "8px",
+            p: 1.5, mb: 2 }}>
+            <Typography variant="caption" sx={{ fontWeight: 700,
+              fontSize: 10, textTransform: "uppercase",
+              letterSpacing: 0.7, color: "#7DD3FC" }}>
+              How it was resolved</Typography>
+            <Typography variant="body2" sx={{ fontSize: 12.5, mt: 0.5 }}>
+              {String(res.next_state ?? "")}</Typography>
+            <Typography variant="caption" color="text.secondary"
+              sx={{ display: "block", fontSize: 11, mt: 0.5 }}>
+              rationale: {String(res.rationale ?? "")}</Typography>
+            {res.verification_criteria != null && (
+              <Typography variant="caption" color="text.secondary"
+                sx={{ display: "block", fontSize: 11, mt: 0.25 }}>
+                verify: {String(res.verification_criteria)}</Typography>)}
+          </Box>)}
+
+        <Typography variant="caption" sx={{ fontWeight: 700,
+          fontSize: 10, textTransform: "uppercase",
+          letterSpacing: 0.7, color: "text.secondary" }}>
+          Timeline</Typography>
+        <Box sx={{ mt: 0.75, mb: 2, display: "flex",
+          flexDirection: "column", gap: 0.5 }}>
+          {timeline.map((t, i) => (
+            <Box key={i} sx={{ display: "flex", gap: 1.25,
+              alignItems: "baseline" }}>
+              <Typography sx={{ fontFamily: "'JetBrains Mono', monospace",
+                fontSize: 10.5, color: "#64748B",
+                minWidth: 128, flexShrink: 0 }}>
+                {t.ts.slice(5, 19).replace("T", " ")}</Typography>
+              <Typography variant="caption" sx={{ fontSize: 11.5,
+                color: "#CBD5E1" }}>{t.event}</Typography>
+            </Box>))}
+        </Box>
+
+        <Box sx={{ display: "flex", gap: 2, flexWrap: "wrap", mb: 2 }}>
+          <Box sx={{ flex: 1, minWidth: 200 }}>
+            <Typography variant="caption" sx={{ fontWeight: 700,
+              fontSize: 10, textTransform: "uppercase",
+              letterSpacing: 0.7, color: "text.secondary" }}>
+              Root cause</Typography>
+            <Typography variant="body2" sx={{ fontSize: 12, mt: 0.5 }}>
+              {String(rc.hypothesis ?? "—")}</Typography>
+            {Array.isArray(rc.evidence) && (
+              <Box component="ul" sx={{ m: "4px 0 0", pl: 2.5 }}>
+                {(rc.evidence as string[]).map((e, i) => (
+                  <Typography key={i} component="li"
+                    variant="caption" color="text.secondary"
+                    sx={{ fontSize: 11 }}>{e}</Typography>))}
+              </Box>)}
+          </Box>
+          <Box sx={{ flex: 1, minWidth: 200 }}>
+            <Typography variant="caption" sx={{ fontWeight: 700,
+              fontSize: 10, textTransform: "uppercase",
+              letterSpacing: 0.7, color: "text.secondary" }}>
+              Impact</Typography>
+            <Box sx={{ mt: 0.5, display: "flex", flexDirection: "column",
+              gap: 0.25 }}>
+              {Object.entries(impact).map(([k, v]) => (
+                <Typography key={k} variant="caption"
+                  color="text.secondary" sx={{ fontSize: 11 }}>
+                  {k.replace(/_/g, " ")}: {String(v)}</Typography>))}
+            </Box>
+          </Box>
+        </Box>
+
+        {items.length > 0 && (
+          <>
+            <Typography variant="caption" sx={{ fontWeight: 700,
+              fontSize: 10, textTransform: "uppercase",
+              letterSpacing: 0.7, color: "text.secondary" }}>
+              Action items</Typography>
+            <Box sx={{ mt: 0.75, display: "flex",
+              flexDirection: "column", gap: 0.75 }}>
+              {items.map((it, i) => (
+                <Box key={i} sx={{ display: "flex", gap: 1,
+                  alignItems: "baseline" }}>
+                  <Typography variant="caption" sx={{
+                    fontFamily: "monospace", fontSize: 10.5,
+                    color: "#7DD3FC", minWidth: 110, flexShrink: 0 }}>
+                    {it.owner}</Typography>
+                  <Typography variant="body2" sx={{ fontSize: 12,
+                    flex: 1 }}>{it.action}</Typography>
+                </Box>))}
+            </Box>
+          </>)}
       </CardContent>
     </Card>);
 }
@@ -282,6 +403,8 @@ function Detail({ id }: { id: string }) {
           <Box sx={{ display: "flex", flexDirection: "column",
             gap: 2.5 }}>
             <GraphPipeline run={latest} />
+            <AnalysisCard run={latest} />
+            <EvidencePanel incidentId={id} />
 
             <Card>
               <CardContent sx={{ p: "16px 18px !important" }}>

@@ -167,6 +167,7 @@ class RunManager:
     def _finish(self, rid: str, incident_id: str, status: str,
                 result: Optional[dict], verdict: Optional[str] = None,
                 error: Optional[str] = None) -> None:
+        escalated = False
         with dbmod.db(self.settings.database_path) as con:
             con.execute(
                 "UPDATE runs SET status=?, result_json=?, error=?,"
@@ -178,16 +179,12 @@ class RunManager:
                 con.execute(
                     "UPDATE incidents SET verdict=?, updated_at=?"
                     " WHERE id=?", (verdict, dbmod.now(), incident_id))
-                from .audit import audit
-                audit(self.settings, actor="agent-runtime",
-                      action="run.verdict", target=rid,
-                      detail={"incident_id": incident_id,
-                              "verdict": verdict})
             if status == "completed" and verdict == "ESCALATE":
                 con.execute(
                     "UPDATE incidents SET status='escalated',"
                     " updated_at=? WHERE id=?",
                     (dbmod.now(), incident_id))
+                escalated = True
             elif status == "completed" and verdict == "APPROVE":
                 con.execute(
                     "UPDATE incidents SET status='resolved',"
@@ -199,6 +196,14 @@ class RunManager:
                     "UPDATE incidents SET status='triaged',"
                     " updated_at=? WHERE id=? AND status='investigating'",
                     (dbmod.now(), incident_id))
+        # audit AFTER the write txn commits — audit() opens its own
+        # connection and would deadlock on our lock otherwise
+        if verdict:
+            from .audit import audit
+            audit(self.settings, actor="agent-runtime",
+                  action="run.verdict", target=rid,
+                  detail={"incident_id": incident_id,
+                          "verdict": verdict})
         self._persist_and_fanout(
             rid, "run_end",
             {"status": status, "verdict": verdict, "error": error})
@@ -209,7 +214,7 @@ class RunManager:
                 asyncio.ensure_future(self._eval_bg(rid))
             except RuntimeError:
                 pass
-        if verdict == "ESCALATE":
+        if escalated:
             self._notify_escalation(incident_id, rid, verdict)
 
     def _notify_escalation(self, incident_id: str, rid: str,

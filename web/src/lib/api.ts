@@ -76,6 +76,9 @@ export const api = {
   telemetry: () =>
     req<{ services: Record<string, import("./types").TelemetryPoint[]>; ticks: number }>(
       "/v1/telemetry"),
+  evidence: (incidentId: string) =>
+    req<import("./types").EvidencePack>(
+      `/v1/incidents/${incidentId}/evidence`),
   audit: (limit = 200) =>
     req<{ events: import("./types").AuditEvent[] }>(`/v1/audit?limit=${limit}`),
   async postmortemText(runId: string): Promise<string> {

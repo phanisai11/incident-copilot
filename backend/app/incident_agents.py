@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from .vendor.harness.agent import SubAgent, Tool
+from .evidence import build_evidence, MODE_TITLE
 
 # -- mock observability backend (deterministic, seeded per incident) ---------
 
@@ -162,46 +165,107 @@ def maybe_llm_reason(system: str, prompt_fn: Callable[[dict, dict], str],
     return reason
 
 
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
 # -- deterministic reasoners ---------------------------------------------------
 
 def scout_reason(task: dict, ctx: dict) -> dict:
+    """Gather + summarize the incident's evidence pack: metric series,
+    log signatures, deploy correlation, error-budget burn."""
     inc = task.get("incident", {})
-    iid = inc.get("id", "?")
-    svc, sev = inc.get("service", "unknown"), inc.get("severity", "SEV-3")
-    logs = fetch_logs(svc, seed=svc + iid)
-    metrics = query_metrics("error_rate", svc, seed=svc + iid)
-    budget = check_error_budget(svc, seed=svc + iid)
-    spike = max(p["v"] for p in metrics["points"])
-    return {"incident_id": iid, "service": svc, "severity": sev,
-            "error_rate_peak": spike,
-            "log_count": logs["count"],
-            "budget_consumed_pct": budget["budget_consumed_pct"],
-            "budget_breached": budget["breached"],
-            "top_log": logs["lines"][0] if logs["lines"] else "",
-            "signals": ["error_rate_spike" if spike > 3 else "normal",
-                        "budget_breach" if budget["breached"]
-                        else "budget_ok"]}
+    ev = build_evidence(inc)
+    ms, ls, eb = ev["metric_summary"], ev["log_summary"], \
+        ev["error_budget"]
+    signals = []
+    if ms["error_rate_peak"] > ms["error_rate_baseline"] * 8:
+        signals.append("error_rate_spike")
+    else:
+        signals.append("normal")
+    signals.append("budget_breach" if eb["breached"] else "budget_ok")
+    if ev["deploy"]:
+        signals.append("deploy_correlation")
+    if ev["failure_mode"] == "dependency_down":
+        signals.append("dependency_failure")
+    if ev["failure_mode"] == "capacity_saturation":
+        signals.append("capacity_saturation")
+    if ev["failure_mode"] == "cert_expiry":
+        signals.append("tls_failure")
+    if ls["error_count"] >= 10:
+        signals.append("log_signature_cluster")
+
+    first_err = next((l["msg"] for l in ev["logs"]
+                      if l["level"] == "ERROR"), "")
+    return {
+        "incident_id": ev["incident_id"], "service": ev["service"],
+        "severity": ev["severity"], "team": ev["team"],
+        "tier": ev["tier"], "environment": ev["environment"],
+        "failure_mode": ev["failure_mode"],
+        "failure_mode_label": ev["failure_mode_label"],
+        "error_rate_peak": ms["error_rate_peak"],
+        "error_rate_baseline": ms["error_rate_baseline"],
+        "spike_ratio": round(ms["error_rate_peak"] /
+                             max(ms["error_rate_baseline"], 0.01), 1),
+        "p99_peak_ms": ms["p99_peak_ms"],
+        "rps_baseline": ms["rps_baseline"],
+        "rps_floor": ms["rps_floor"],
+        "log_count": ls["total_lines"],
+        "error_count": ls["error_count"],
+        "warn_count": ls["warn_count"],
+        "first_error_ts": ls["first_error_ts"],
+        "top_signature": ls["top_signature"],
+        "budget_burn_rate_x": eb["burn_rate_x"],
+        "budget_breached": eb["breached"],
+        "estimated_failed_requests":
+            ev["impact"]["estimated_failed_requests"],
+        "affected_dependencies": ev["impact"]["affected_dependencies"],
+        "affected_endpoints": ev["impact"]["affected_endpoints"],
+        "deploy": ev["deploy"],
+        "runbook": ev["runbook"],
+        "window_minutes": ev["window"]["minutes"],
+        "top_log": first_err,
+        "signals": signals,
+    }
 
 
 def analyst_reason(task: dict, ctx: dict) -> dict:
+    """Risk = weighted evidence: spike magnitude, customer exposure,
+    budget burn, deploy correlation, estimated blast radius."""
     s = ctx["nodes"]["scout"]["output"]
-    sev_w = {"SEV-1": 0.5, "SEV-2": 0.35, "SEV-3": 0.2,
-             "SEV-4": 0.1}.get(s.get("severity"), 0.2)
-    # severity dominates; telemetry modulates within a bounded band so a
-    # SEV-4 can never escalate on metric noise alone
-    signal = min(0.30, s.get("error_rate_peak", 0) * 0.02) \
-        + (0.10 if s.get("budget_breached") else 0)
-    risk = round(min(0.95, sev_w + signal), 3)
-    return {"risk": risk,
-            "factors": [f"severity={s.get('severity')}",
-                        f"error_rate_peak={s.get('error_rate_peak')}",
-                        f"budget_breached={s.get('budget_breached')}"],
+    sev_w = {"SEV-1": 0.42, "SEV-2": 0.30, "SEV-3": 0.18,
+             "SEV-4": 0.08}.get(s.get("severity"), 0.18)
+
+    spike_ratio = s.get("spike_ratio", 1.0)
+    m_spike = min(0.22, max(0.0, (spike_ratio - 5) * 0.03))
+    m_tier = 0.10 if s.get("tier") == "tier-0" else 0.04
+    m_budget = 0.10 if s.get("budget_breached") else 0.0
+    m_deploy = 0.08 if s.get("deploy") else 0.0
+    m_blast = min(0.08, (s.get("estimated_failed_requests") or 0)
+                  / 200000.0)
+    m_dep = 0.04 if "dependency_failure" in s.get("signals", []) else 0
+
+    risk = round(min(0.95, sev_w + m_spike + m_tier + m_budget
+                     + m_deploy + m_blast + m_dep), 3)
+    factors = [
+        f"severity={s.get('severity')} (+{sev_w})",
+        f"error spike {s.get('error_rate_baseline')}%→"
+        f"{s.get('error_rate_peak')}% (x{s.get('spike_ratio')})",
+        f"failure_mode={s.get('failure_mode_label')}",
+        f"est. failed requests={s.get('estimated_failed_requests')}",
+        f"budget burn x{s.get('budget_burn_rate_x')}",
+        f"deploy correlated={bool(s.get('deploy'))}",
+        f"tier={s.get('tier')}",
+    ]
+    return {"risk": risk, "factors": factors,
             "recommendation": ("escalate" if risk >= 0.6 else
                                "monitor" if risk >= 0.35 else "resolve")}
 
 
 def decider_reason(task: dict, ctx: dict) -> dict:
     a = ctx["nodes"]["analyst"]["output"]
+    s = ctx["nodes"]["scout"]["output"]
     risk = a.get("risk", 0.5)
     if risk >= 0.6:
         verdict = "ESCALATE"
@@ -209,42 +273,233 @@ def decider_reason(task: dict, ctx: dict) -> dict:
         verdict = "REQUEST_CHANGES"
     else:
         verdict = "APPROVE"
+    rationale = (
+        f"{s.get('failure_mode_label')} on {s.get('service')} "
+        f"({s.get('severity')}): error rate "
+        f"{s.get('error_rate_baseline')}%→{s.get('error_rate_peak')}%, "
+        f"~{s.get('estimated_failed_requests')} failed requests, "
+        f"risk={risk} → {verdict}")
     return {"verdict": verdict, "risk": risk,
-            "rationale": a.get("recommendation", "")}
+            "rationale": rationale,
+            "failure_mode": s.get("failure_mode")}
 
 
 def escalation_reason(task: dict, ctx: dict) -> dict:
     inc = task.get("incident", {})
     s = ctx["nodes"]["scout"]["output"]
-    page = page_oncall(inc.get("service", "?"),
-                       inc.get("severity", "SEV-3"))
-    return {"paged": page["paged"], "channel": page["channel"],
-            "reason": f"verdict=ESCALATE risk={s.get('error_rate_peak')}",
-            "ack_deadline_s": 300}
+    d = ctx["nodes"]["decider"]["output"]
+    sev = s.get("severity", "SEV-3")
+    runbook = s.get("runbook", "")
+    return {
+        "paged": True,
+        "channel": "#incident-bridge",
+        "page_payload": {
+            "service": s.get("service"),
+            "severity": sev,
+            "summary": d.get("rationale", "")[:200],
+            "failure_mode": s.get("failure_mode_label"),
+            "runbook": runbook,
+            "estimated_failed_requests":
+                s.get("estimated_failed_requests"),
+            "top_signature": s.get("top_signature", "")[:120],
+        },
+        "reason": f"verdict={d.get('verdict')} risk={d.get('risk')}",
+        "ack_deadline_s": 300 if sev in ("SEV-1", "SEV-2") else 900,
+        "escalation_policy": ("SEV-1/2 page on-call immediately; "
+                              "bridge bridge opened"),
+    }
+
+
+_MODE_ACTIONS = {
+    "bad_deploy": [
+        ("rollback_deploy", "revert to last-known-good build"),
+        ("freeze_deploys", "block merges to the service until stable"),
+        ("verify_recovery", "watch error_rate return to baseline "
+                            "for 10 consecutive minutes"),
+    ],
+    "dependency_down": [
+        ("failover_dependency", "route to secondary region / "
+                               "fallback provider"),
+        ("open_vendor_bridge", "page the dependency owner's on-call"),
+        ("shed_traffic", "enable degraded mode for non-critical "
+                         "endpoints"),
+    ],
+    "capacity_saturation": [
+        ("scale_out", "add +50% worker capacity immediately"),
+        ("admission_control", "enable request shedding at the edge"),
+        ("drain_backlog", "prioritize queue drain over new work"),
+    ],
+    "config_drift": [
+        ("revert_config", "restore last-known-good config snapshot"),
+        ("disable_drifted_flag", "turn off the drifted feature flag"),
+        ("config_audit", "diff live config vs git source of truth"),
+    ],
+    "noisy_neighbor": [
+        ("throttle_batch", "cap the noisy batch job to 25% CPU"),
+        ("isolate_quota", "move batch workload to dedicated pool"),
+        ("reschedule_job", "defer heavy jobs to off-peak window"),
+    ],
+    "cert_expiry": [
+        ("rotate_cert", "push renewed certificate to trust chain"),
+        ("extend_chain", "verify intermediate certs are current"),
+        ("cert_automation", "enable auto-renewal for this cert"),
+    ],
+}
 
 
 def planner_reason(task: dict, ctx: dict) -> dict:
+    """Mitigation plan conditioned on the diagnosed failure mode —
+    each action carries its own rationale."""
     s = ctx["nodes"]["scout"]["output"]
+    d = ctx["nodes"]["decider"]["output"]
     sev = s.get("severity", "SEV-3")
-    actions = ["capture timeline", "freeze deploys for service",
-               "page service owner"]
+    mode = s.get("failure_mode", "config_drift")
+
+    actions = []
+    for kind, why in _MODE_ACTIONS.get(mode, _MODE_ACTIONS[
+            "config_drift"]):
+        actions.append({"action": kind, "rationale": why,
+                        "owner": "sre-oncall"})
     if sev in ("SEV-1", "SEV-2"):
-        actions.insert(0, "declare incident bridge")
+        actions.insert(0, {"action": "declare_incident_bridge",
+                           "rationale": "severity requires a bridge "
+                                        "with comms lead",
+                           "owner": "incident-commander"})
     if s.get("budget_breached"):
-        actions.append("initiate error-budget review")
+        actions.append({"action": "error_budget_review",
+                        "rationale": "SLO budget consumed — postmortem "
+                                     "must include budget analysis",
+                        "owner": "service-owner"})
+    if d.get("verdict") == "APPROVE":
+        actions = [{"action": "monitor_only",
+                    "rationale": "risk below threshold — watch metrics "
+                                 "for 30 min then close",
+                    "owner": "sre-oncall"}]
+
     return {"service": s.get("service"), "severity": sev,
-            "actions": actions}
+            "failure_mode": mode,
+            "failure_mode_label": s.get("failure_mode_label"),
+            "actions": actions,
+            "verification": "error_rate < baseline*2 for 10min and "
+                            "p99 < SLO",
+            "runbook": s.get("runbook")}
 
 
 def scribe_reason(task: dict, ctx: dict) -> dict:
+    """Postmortem assembled from the evidence pack: real timeline,
+    impact numbers, root-cause hypothesis, and the resolution path."""
     inc = task.get("incident", {})
+    s = ctx["nodes"]["scout"]["output"]
+    a = ctx["nodes"]["analyst"]["output"]
     d = ctx["nodes"]["decider"]["output"]
-    pm = draft_postmortem(inc.get("title", "incident"),
-                          inc.get("severity", "SEV-3"),
-                          summary=f"verdict={d.get('verdict')}")
-    return {"draft_id": pm["draft_id"], "title": pm["title"],
-            "severity": pm["severity"], "sections": pm["sections"],
-            "verdict": d.get("verdict")}
+    p = ctx["nodes"].get("planner", {}).get("output", {})
+    esc = ctx["nodes"].get("escalation_officer", {}).get("output")
+    ev = build_evidence(inc)
+
+    win = ev["window"]
+    # timeline: onset -> first error -> peak -> detection -> verdict
+    peak_i = max(range(len(ev["metrics"])),
+                 key=lambda i: ev["metrics"][i]["error_rate"])
+    peak_ts = ev["metrics"][peak_i]["t"]
+    timeline = [
+        {"ts": win["start"], "event": "baseline — metrics nominal"},
+        {"ts": win["start"], "event": f"failure mode onset "
+         f"({s.get('failure_mode_label')})"},
+    ]
+    if s.get("first_error_ts"):
+        timeline.append({"ts": s["first_error_ts"],
+                         "event": f"first ERROR signature: "
+                                  f"{(s.get('top_signature') or '')[:80]}"})
+    timeline.append({"ts": peak_ts,
+                     "event": f"error rate peak "
+                              f"{s.get('error_rate_peak')}% "
+                              f"(x{s.get('spike_ratio')} baseline)"})
+    timeline.append({"ts": _iso(inc.get("created_at", 0)),
+                     "event": f"incident declared — agent graph "
+                              f"investigating"})
+    timeline.append({"ts": _iso(time.time()),
+                     "event": f"verdict {d.get('verdict')} "
+                              f"(risk={d.get('risk')})"})
+    if esc:
+        timeline.append({"ts": _iso(time.time()),
+                         "event": f"on-call paged via "
+                                  f"{esc.get('channel')} — ack "
+                                  f"deadline {esc.get('ack_deadline_s')}s"})
+
+    impact = {
+        "estimated_failed_requests":
+            ev["impact"]["estimated_failed_requests"],
+        "error_minutes": ev["impact"]["error_minutes"],
+        "affected_endpoints": ev["impact"]["affected_endpoints"],
+        "affected_dependencies":
+            ev["impact"]["affected_dependencies"],
+        "customer_facing": ev["impact"]["customer_facing"],
+    }
+    root_cause = {
+        "hypothesis": s.get("failure_mode_label"),
+        "mode": s.get("failure_mode"),
+        "evidence": [
+            f"top error signature: {(s.get('top_signature') or '')[:100]}",
+            f"{s.get('error_count')} ERROR / {s.get('warn_count')} WARN "
+            f"lines in {s.get('window_minutes')}min window",
+        ] + ([f"deploy {s['deploy']['sha'][:8]} "
+              f"'{s['deploy']['title']}' by {s['deploy']['author']} "
+              f"correlates with onset"] if s.get("deploy") else []),
+    }
+    action_items = [
+        {"action": act.get("action"), "owner": act.get("owner"),
+         "rationale": act.get("rationale")}
+        for act in (p.get("actions") or [])]
+    action_items += [
+        {"action": "verify_recovery_metrics",
+         "owner": "sre-oncall",
+         "rationale": "confirm error rate and p99 return to "
+                      "baseline before closing"},
+        {"action": "blameless_review",
+         "owner": "service-owner",
+         "rationale": "schedule review within 48h per incident "
+                      "policy"},
+    ]
+
+    resolution = {
+        "verdict": d.get("verdict"),
+        "risk": d.get("risk"),
+        "rationale": d.get("rationale"),
+        "next_state": ("escalated — human incident commander takes "
+                       "over" if d.get("verdict") == "ESCALATE" else
+                       "triaged — mitigation plan queued for "
+                       "operator approval" if d.get("verdict") ==
+                       "REQUEST_CHANGES" else
+                       "resolved — monitor and close"),
+        "verification_criteria": p.get("verification"),
+        "runbook": s.get("runbook"),
+    }
+
+    pm_id = f"pm-{abs(hash(inc.get('id', 'x'))) % 90000 + 10000}"
+    return {
+        "draft_id": pm_id,
+        "title": inc.get("title", "incident"),
+        "severity": s.get("severity"),
+        "verdict": d.get("verdict"),
+        "sections": ["summary", "timeline", "impact", "root_cause",
+                     "action_items"],
+        "postmortem": {
+            "summary": (f"{inc.get('title')}: {s.get('failure_mode_label')} "
+                        f"on {s.get('service')} "
+                        f"({s.get('severity')}). Error rate peaked at "
+                        f"{s.get('error_rate_peak')}% — an "
+                        f"{round(s.get('spike_ratio', 1))}x spike over "
+                        f"baseline. ~{ev['impact']['estimated_failed_requests']} "
+                        f"requests failed. Verdict: {d.get('verdict')} "
+                        f"(risk {d.get('risk')})."),
+            "timeline": timeline,
+            "impact": impact,
+            "root_cause": root_cause,
+            "action_items": action_items,
+        },
+        "resolution": resolution,
+        "generated_by": "agent-graph",
+    }
 
 
 def build_incident_agents(provider: str = "", model: str = ""

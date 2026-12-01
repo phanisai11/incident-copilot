@@ -51,3 +51,36 @@ export interface AuditEvent {
   id: number; actor: string; action: string; target: string;
   detail: Record<string, unknown>; created_at: number;
 }
+
+export interface EvidenceLog {
+  ts: string; level: string; msg: string;
+}
+export interface EvidencePack {
+  incident_id: string; service: string; severity: string;
+  team: string; tier: string; environment: string;
+  components: string[]; dependencies: string[];
+  failure_mode: string; failure_mode_label: string;
+  runbook: string;
+  window: { start: string; end: string; minutes: number;
+            onset_min: number };
+  metrics: { t: string; rps: number; error_rate: number;
+             p99_ms: number }[];
+  metric_summary: { rps_baseline: number; rps_floor: number;
+    error_rate_baseline: number; error_rate_peak: number;
+    p99_peak_ms: number };
+  logs: EvidenceLog[];
+  log_summary: { total_lines: number; error_count: number;
+    warn_count: number; first_error_ts: string | null;
+    last_error_ts: string | null; top_signature: string };
+  deploy: { sha: string; service: string; deployed_at: string;
+            author: string; title: string;
+            minutes_before_onset: number } | null;
+  error_budget: { slo_target: string;
+    error_minutes_this_incident: number;
+    monthly_budget_remaining_pct: number;
+    breached: boolean; burn_rate_x: number };
+  impact: { estimated_failed_requests: number; error_minutes: number;
+    affected_endpoints: string[]; affected_dependencies: string[];
+    customer_facing: boolean };
+  generated_at: string; generator: string;
+}

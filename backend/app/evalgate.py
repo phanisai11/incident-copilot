@@ -153,8 +153,10 @@ def _raw_cases(run: dict) -> list[dict]:
                "action_items"], ["quality"]),
         _case("scout-signals-known", scout.get("signals"),
               _score_subset,
-              ["error_rate_spike", "budget_breach", "normal",
-               "budget_ok"], ["quality"]),
+              ["error_rate_spike", "budget_breach", "normal", "budget_ok",
+               "deploy_correlation", "dependency_failure",
+               "capacity_saturation", "tls_failure",
+               "log_signature_cluster"], ["quality"]),
     ]
     if severity in ("SEV-1", "SEV-2"):
         cases.append(_case(
