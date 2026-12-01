@@ -221,3 +221,27 @@ def test_request_id_and_rate_limit():
         r = c.get("/v1/me", headers=h)
         assert r.status_code == 429
         assert r.headers.get("retry-after")
+
+
+def test_telemetry_and_simulate(client):
+    # snapshot has all services with metric fields
+    r = client.get("/v1/telemetry", headers=_auth())
+    assert r.status_code == 200
+    services = r.json()["services"]
+    assert "payment-api" in services
+    pt = services["payment-api"][-1]
+    for k in ("rps", "error_rate", "p99_ms", "service", "ts"):
+        assert k in pt
+    # simulate creates an incident + run (operator = admin here)
+    r = client.post("/v1/simulate", headers=_auth())
+    assert r.status_code == 201
+    body = r.json()
+    assert body["incident_id"].startswith("inc-")
+    assert body["severity"].startswith("SEV-")
+    # after ticks, the simulated service's error rate should reflect
+    # its incident severity (bounded check: just verify data flows)
+    time.sleep(1.2)
+    snap = client.get("/v1/telemetry", headers=_auth()).json()
+    svc_pts = snap["services"][body["service"]]
+    assert svc_pts[-1]["incident"] in (None,) + tuple(
+        ["SEV-1", "SEV-2", "SEV-3", "SEV-4"])

@@ -42,3 +42,12 @@ export interface EvalCompare {
   case_deltas?: { case: string; baseline: number;
                   candidate: number; delta: number }[];
 }
+
+export interface TelemetryPoint {
+  service: string; ts: number; rps: number;
+  error_rate: number; p99_ms: number; incident?: string | null;
+}
+export interface AuditEvent {
+  id: number; actor: string; action: string; target: string;
+  detail: Record<string, unknown>; created_at: number;
+}

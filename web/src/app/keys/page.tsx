@@ -1,14 +1,29 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
+import {
+  Box, Card, CardContent, TextField, Button, MenuItem, Select,
+  FormControl, InputLabel, Typography, Alert, Chip, IconButton,
+  Tooltip, Table, TableBody, TableCell, TableContainer, TableHead,
+  TableRow, Paper, Dialog, DialogTitle, DialogContent, DialogActions,
+  Stack, CircularProgress,
+} from "@mui/material";
+import { ContentCopyOutlined, DeleteOutlineOutlined,
+  VpnKeyOutlined, AddOutlined } from "@mui/icons-material";
 import AuthGate from "@/components/AuthGate";
-import StatusBadge from "@/components/StatusBadge";
 import { api, setKey } from "@/lib/api";
 import type { ApiKey } from "@/lib/types";
 
+const ROLE_COLOR: Record<string, "error" | "warning" | "info"> = {
+  admin: "error", operator: "warning", viewer: "info",
+};
+
 function Keys() {
   const [keys, setKeys] = useState<ApiKey[]>([]);
-  const [form, setForm] = useState({ user_name: "", role: "viewer", label: "" });
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState({ user_name: "", role: "viewer",
+    label: "" });
   const [created, setCreated] = useState("");
+  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
   const load = useCallback(() => {
@@ -16,82 +31,147 @@ function Keys() {
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submit() {
+    setBusy(true); setErr("");
     try {
       const r = await api.createKey(form);
-      setCreated(r.api_key); setForm({ user_name: "", role: "viewer", label: "" });
+      setCreated(r.api_key);
+      setForm({ user_name: "", role: "viewer", label: "" });
+      setOpen(false);
       load();
     } catch (ex) { setErr(String(ex)); }
+    finally { setBusy(false); }
+  }
+
+  async function revoke(id: number) {
+    try { await api.revokeKey(id); load(); }
+    catch (e) { setErr(String(e)); }
   }
 
   return (
-    <div className="space-y-6 max-w-3xl">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">API Keys</h1>
-        <p className="text-sm text-zinc-500 mt-1">Issue and revoke access credentials</p>
-      </div>
+    <Box sx={{ maxWidth: 860, display: "flex", flexDirection: "column",
+      gap: 2 }}>
+      <Box sx={{ display: "flex", alignItems: "center",
+        justifyContent: "space-between" }}>
+        <Box>
+          <Typography variant="h5">API keys</Typography>
+          <Typography variant="body2" color="text.secondary">
+            Issue and revoke access credentials — plaintext is shown
+            once at creation</Typography>
+        </Box>
+        <Button variant="contained" startIcon={<AddOutlined />}
+          onClick={() => setOpen(true)}>New key</Button>
+      </Box>
+
+      {err && <Alert severity="error" onClose={() => setErr("")}>
+        {err}</Alert>}
+
       {created && (
-        <div className="bg-emerald-500/5 border border-emerald-500/30 rounded-2xl p-5">
-          <p className="text-sm text-emerald-300">Key created — copy now, it won't be shown again:</p>
-          <code className="block mt-2 text-emerald-200 break-all">{created}</code>
-          <button onClick={() => { setKey(created); location.href = "/"; }}
-            className="mt-2 text-xs bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1 rounded">
-            use this key</button>
-        </div>)}
-      <form onSubmit={submit} className="bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-5 flex gap-3 items-end">
-        <div className="flex-1">
-          <label className="text-xs text-zinc-500">User</label>
-          <input required value={form.user_name}
-            onChange={(e) => setForm({ ...form, user_name: e.target.value })}
-            className="w-full mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500 transition" />
-        </div>
-        <div>
-          <label className="text-xs text-zinc-500">Role</label>
-          <select value={form.role}
-            onChange={(e) => setForm({ ...form, role: e.target.value })}
-            className="mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500 transition">
-            {["viewer", "operator", "admin"].map((r) => <option key={r}>{r}</option>)}
-          </select>
-        </div>
-        <div className="flex-1">
-          <label className="text-xs text-zinc-500">Label</label>
-          <input value={form.label}
-            onChange={(e) => setForm({ ...form, label: e.target.value })}
-            className="w-full mt-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500 transition" />
-        </div>
-        <button className="bg-indigo-600 hover:bg-indigo-500 text-white text-sm px-4 py-2 rounded-lg">Create</button>
-      </form>
-      {err && <p className="text-red-400 text-sm">{err}</p>}
-      <div className="bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden">
-        <table className="w-full text-sm">
-          <thead className="text-zinc-500 text-xs uppercase border-b border-zinc-800">
-            <tr><th className="text-left px-4 py-3">User</th>
-              <th className="text-left px-4 py-3">Role</th>
-              <th className="text-left px-4 py-3">Key</th>
-              <th className="text-left px-4 py-3">Label</th>
-              <th className="text-left px-4 py-3">Status</th>
-              <th className="px-4 py-3"></th></tr>
-          </thead>
-          <tbody>
-            {keys.map((k) => (
-              <tr key={k.id} className="border-b border-zinc-800/60">
-                <td className="px-4 py-3 text-zinc-200">{k.user}</td>
-                <td className="px-4 py-3"><StatusBadge value={k.role} /></td>
-                <td className="px-4 py-3 font-mono text-zinc-500">{k.key_prefix}…</td>
-                <td className="px-4 py-3 text-zinc-400">{k.label}</td>
-                <td className="px-4 py-3">{k.revoked ? <StatusBadge value="FAIL" /> : <StatusBadge value="PASS" />}</td>
-                <td className="px-4 py-3 text-right">
-                  {!k.revoked &&
-                    <button onClick={async () => { await api.revokeKey(k.id); load(); }}
-                      className="text-xs text-red-400 hover:text-red-300">revoke</button>}
-                </td>
-              </tr>))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
+        <Alert severity="success"
+          action={
+            <Stack direction="row" spacing={1}>
+              <Button size="small" startIcon={<ContentCopyOutlined
+                sx={{ fontSize: 14 }} />}
+                onClick={() => navigator.clipboard.writeText(created)}>
+                Copy</Button>
+              <Button size="small" onClick={() => {
+                setKey(created); location.href = "/";
+              }}>Use key</Button>
+            </Stack>}>
+          <Box component="span" sx={{ fontFamily: "monospace",
+            fontSize: 12, wordBreak: "break-all" }}>{created}</Box>
+          <Typography variant="caption" sx={{ display: "block",
+            mt: 0.5 }}>Store it now — it won't be shown again.</Typography>
+        </Alert>)}
+
+      <Paper variant="outlined" sx={{ overflow: "hidden" }}>
+        <TableContainer>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell>Prefix</TableCell>
+                <TableCell>User</TableCell>
+                <TableCell>Role</TableCell>
+                <TableCell>Label</TableCell>
+                <TableCell>Status</TableCell>
+                <TableCell>Created</TableCell>
+                <TableCell align="right">Actions</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {keys.map((k) => (
+                <TableRow key={k.id} hover>
+                  <TableCell sx={{ fontFamily: "monospace",
+                    fontSize: 12 }}>{k.key_prefix}…</TableCell>
+                  <TableCell sx={{ fontWeight: 600 }}>{k.user}</TableCell>
+                  <TableCell><Chip size="small"
+                    color={ROLE_COLOR[k.role] ?? "default"}
+                    label={k.role} variant="outlined" /></TableCell>
+                  <TableCell sx={{ color: "text.secondary",
+                    fontSize: 12.5 }}>{k.label || "—"}</TableCell>
+                  <TableCell>
+                    <Chip size="small"
+                      label={k.revoked ? "revoked" : "active"}
+                      color={k.revoked ? "default" : "success"}
+                      variant={k.revoked ? "outlined" : "filled"}
+                      sx={{ fontSize: 11 }} /></TableCell>
+                  <TableCell sx={{ fontSize: 12, color: "text.secondary",
+                    whiteSpace: "nowrap" }}>
+                    {new Date(k.created_at * 1000)
+                      .toLocaleDateString("en-GB")}</TableCell>
+                  <TableCell align="right">
+                    {!k.revoked && (
+                      <Tooltip title="Revoke">
+                        <IconButton size="small" color="error"
+                          onClick={() => revoke(k.id)}>
+                          <DeleteOutlineOutlined sx={{ fontSize: 17 }} />
+                        </IconButton>
+                      </Tooltip>)}
+                  </TableCell>
+                </TableRow>))}
+              {keys.length === 0 && (
+                <TableRow><TableCell colSpan={7} align="center"
+                  sx={{ py: 6, color: "text.secondary" }}>
+                  <VpnKeyOutlined sx={{ fontSize: 22, display: "block",
+                    mx: "auto", mb: 1, opacity: 0.5 }} />
+                  No keys yet</TableCell></TableRow>)}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      </Paper>
+
+      <Dialog open={open} onClose={() => setOpen(false)}
+        maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontSize: 16 }}>Issue API key</DialogTitle>
+        <DialogContent sx={{ display: "flex", flexDirection: "column",
+          gap: 2, pt: "8px !important" }}>
+          <TextField size="small" label="User name" required
+            value={form.user_name}
+            onChange={(e) => setForm({ ...form,
+              user_name: e.target.value })} />
+          <FormControl size="small" fullWidth>
+            <InputLabel>Role</InputLabel>
+            <Select value={form.role} label="Role"
+              onChange={(e) => setForm({ ...form, role: e.target.value })}>
+              <MenuItem value="viewer">viewer — read only</MenuItem>
+              <MenuItem value="operator">operator — run + comment</MenuItem>
+              <MenuItem value="admin">admin — keys + audit</MenuItem>
+            </Select>
+          </FormControl>
+          <TextField size="small" label="Label (optional)"
+            placeholder="e.g. oncall-laptop"
+            value={form.label}
+            onChange={(e) => setForm({ ...form, label: e.target.value })} />
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2.5 }}>
+          <Button onClick={() => setOpen(false)}>Cancel</Button>
+          <Button variant="contained" onClick={submit}
+            disabled={busy || !form.user_name.trim()}>
+            {busy ? <CircularProgress size={16} /> : "Create key"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+    </Box>);
 }
 
 export default function Page() {

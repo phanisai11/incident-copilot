@@ -38,7 +38,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         bootstrap_key = bootstrap(settings)
         app.state.manager = RunManager(settings)
         app.state.settings = settings
+        from .telemetry import get_hub
+        hub = get_hub(lambda: settings.database_path)
+        app.state.telemetry = hub
+        hub.start()
         yield
+        await hub.stop()
 
     app = FastAPI(title="incident-copilot", version="1.0.0",
                   lifespan=lifespan)
@@ -255,6 +260,75 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         audit(settings, p.name, "key.revoke", str(kid))
         return {"revoked": kid}
 
+
+    # -- synthetic telemetry (realtime ops signal) -----------------------------------
+    @app.get("/v1/telemetry")
+    def telemetry_snapshot(request: Request,
+                           p: Principal = Depends(viewer)):
+        hub = request.app.state.telemetry
+        return {"services": hub.snapshot(), "ticks": hub.ticks,
+                "ts": dbmod.now()}
+
+    @app.websocket("/v1/ws/telemetry")
+    async def ws_telemetry(websocket: WebSocket):
+        settings = websocket.app.state.settings
+        raw = websocket.query_params.get("key") or ""
+        auth = websocket.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            raw = auth[7:].strip()
+        with dbmod.db(settings.database_path) as con:
+            row = con.execute(
+                "SELECT u.role FROM api_keys k JOIN users u"
+                " ON u.id=k.user_id WHERE k.key_hash=? AND k.revoked=0",
+                (hash_key(raw),)).fetchone() if raw else None
+        if not row:
+            await websocket.close(code=4001)
+            return
+        await websocket.accept()
+        hub = websocket.app.state.telemetry
+        q = await hub.subscribe()
+        try:
+            while True:
+                msg = await q.get()
+                await websocket.send_text(msg)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        finally:
+            hub.unsubscribe(q)
+
+    @app.post("/v1/simulate", status_code=201)
+    async def simulate(request: Request,
+                       p: Principal = Depends(operator)):
+        """Spawn a random synthetic incident and auto-run the graph —
+        the demo 'generate load' button."""
+        import random as _r
+        svc = _r.choice(["payment-api", "auth", "search",
+                         "checkout", "notifications", "inventory"])
+        sev = _r.choices(["SEV-1", "SEV-2", "SEV-3", "SEV-4"],
+                         weights=[15, 30, 40, 15])[0]
+        templates = {
+            "payment-api": "elevated 502s on charge endpoint",
+            "auth": "login latency spike, token refresh failures",
+            "search": "query timeouts under load",
+            "checkout": "cart total mismatches reported",
+            "notifications": "push delivery delays",
+            "inventory": "stock counts drifting",
+        }
+        iid = "inc-" + uuid.uuid4().hex[:10]
+        now = dbmod.now()
+        with dbmod.db(settings.database_path) as con:
+            con.execute(
+                "INSERT INTO incidents(id,title,service,severity,"
+                "description,status,created_by,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,'new',?,?,?)",
+                (iid, f"{svc}: {templates[svc]}", svc, sev,
+                 f"synthetic incident injected by {p.name}",
+                 p.name, now, now))
+        audit(settings, p.name, "incident.simulate", iid,
+              {"service": svc, "severity": sev})
+        run = await manager(request).start_run(iid)
+        return {"incident_id": iid, "run_id": run["id"],
+                "service": svc, "severity": sev}
 
     # -- audit trail (admin/operator) ---------------------------------------------
     @app.get("/v1/audit")

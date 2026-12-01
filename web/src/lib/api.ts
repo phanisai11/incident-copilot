@@ -67,6 +67,17 @@ export const api = {
   compareEvals: (runId: string, withRun: string) =>
     req<import("./types").EvalCompare>(
       `/v1/runs/${runId}/compare?with_run=${withRun}`),
+  startRun: (incidentId: string) =>
+    req<import("./types").Run>(`/v1/incidents/${incidentId}/runs`,
+      { method: "POST" }),
+  simulate: () =>
+    req<{ incident_id: string; run_id: string; service: string;
+          severity: string }>("/v1/simulate", { method: "POST" }),
+  telemetry: () =>
+    req<{ services: Record<string, import("./types").TelemetryPoint[]>; ticks: number }>(
+      "/v1/telemetry"),
+  audit: (limit = 200) =>
+    req<{ events: import("./types").AuditEvent[] }>(`/v1/audit?limit=${limit}`),
   async postmortemText(runId: string): Promise<string> {
     const res = await fetch(`${BASE}/v1/runs/${runId}/postmortem.md`, {
       headers: { Authorization: `Bearer ${getKey()}` },
@@ -76,14 +87,18 @@ export const api = {
   },
 };
 
+function wsBase(): string {
+  if (API_URL) return API_URL.replace(/^http/, "ws");
+  if (typeof window !== "undefined")
+    return `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`;
+  return "ws://localhost:8000";
+}
+
+export function wsTelemetryUrl(): string {
+  return `${wsBase()}/v1/ws/telemetry?key=${encodeURIComponent(getKey())}`;
+}
+
 export function wsUrl(runId: string, after = 0): string {
-  let base: string;
-  if (API_URL) {
-    base = API_URL.replace(/^http/, "ws");
-  } else if (typeof window !== "undefined") {
-    base = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`;
-  } else {
-    base = "ws://localhost:8000";
-  }
+  const base = wsBase();
   return `${base}/v1/ws/runs/${runId}?key=${encodeURIComponent(getKey())}&after=${after}`;
 }

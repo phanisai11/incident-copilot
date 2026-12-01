@@ -1,9 +1,19 @@
 "use client";
 import { use, useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  Box, Grid, Card, CardContent, Typography, Button, Chip,
+  Alert, CircularProgress, Stack, Divider, IconButton, Tooltip,
+  Accordion, AccordionSummary, AccordionDetails,
+} from "@mui/material";
+import {
+  ArrowBackOutlined, DownloadOutlined, ScienceOutlined,
+  ExpandMoreOutlined, PlayArrowOutlined,
+} from "@mui/icons-material";
 import AuthGate from "@/components/AuthGate";
 import EventStream from "@/components/EventStream";
-import StatusBadge from "@/components/StatusBadge";
 import Comments from "@/components/Comments";
+import { StatusChip, SevChip } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { EvalCompare, EvalResult, Incident, Run } from "@/lib/types";
 
@@ -13,81 +23,129 @@ const NODE_LABEL: Record<string, string> = {
   scout: "Scout", analyst: "Analyst", decider: "Decider",
   escalation_officer: "Escalation", planner: "Planner", scribe: "Scribe",
 };
+const NODE_DESC: Record<string, string> = {
+  scout: "gathers telemetry signals",
+  analyst: "scores risk",
+  decider: "issues verdict",
+  escalation_officer: "pages on-call (SEV-1 only)",
+  planner: "drafts mitigation steps",
+  scribe: "writes postmortem",
+};
 
 function GraphPipeline({ run }: { run: Run | undefined }) {
   const results = run?.result?.results ?? [];
   const byNode = new Map(results.map((r) => [r.node, r]));
-  const done = new Set(results.filter((r) => r.status === "completed")
-    .map((r) => r.node));
+  const completed = new Set(results.filter((r) =>
+    r.status === "completed").map((r) => r.node));
+  const failed = new Set(results.filter((r) =>
+    r.status === "failed").map((r) => r.node));
+
   return (
-    <div className="bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-5">
-      <div className="flex items-center justify-between mb-5">
-        <h3 className="text-sm font-medium text-zinc-300">Agent graph</h3>
-        {run && <StatusBadge value={run.status} />}
-      </div>
-      <div className="flex items-stretch gap-0 overflow-x-auto scroll-slim">
-        {NODE_ORDER.map((nid, idx) => {
-          const r = byNode.get(nid);
-          const state = r?.status === "completed" ? "done"
-            : r?.status === "failed" ? "failed"
-            : done.has(nid) || results.length ? "pending" : "idle";
-          const isActive = r && r.status !== "completed" &&
-            r.status !== "failed";
-          return (
-            <div key={nid} className="flex items-center shrink-0">
-              <div className={`w-28 rounded-xl border px-3 py-2.5 text-center
-                transition ${state === "done"
-                  ? "border-emerald-500/40 bg-emerald-500/10"
-                  : state === "failed"
-                  ? "border-red-500/40 bg-red-500/10"
-                  : isActive
-                  ? "border-sky-500/50 bg-sky-500/10"
-                  : "border-zinc-800 bg-zinc-900/50"}`}>
-                <div className={`text-[10px] font-semibold uppercase
-                  tracking-wider ${state === "done" ? "text-emerald-300"
-                    : state === "failed" ? "text-red-300"
-                    : isActive ? "text-sky-300" : "text-zinc-600"}`}>
-                  {NODE_LABEL[nid]}</div>
-                <div className={`mt-1 text-[10px] ${state === "done"
-                  ? "text-emerald-500/80" : state === "failed"
-                  ? "text-red-400" : "text-zinc-600"}`}>
-                  {state === "done" ? "complete"
-                    : state === "failed" ? "failed"
-                    : isActive ? "running" : "waiting"}</div>
-              </div>
-              {idx < NODE_ORDER.length - 1 && (
-                <div className={`w-6 h-px mx-1 ${done.has(nid)
-                  ? "bg-emerald-500/50" : "bg-zinc-800"}`} />)}
-            </div>);
-        })}
-      </div>
-      {results.length > 0 && (
-        <div className="mt-5 space-y-2">
-          {results.map((n) => (
-            <details key={n.node} className="group">
-              <summary className="flex items-center gap-2 text-xs
-                cursor-pointer text-zinc-400 hover:text-zinc-200
-                select-none">
-                <StatusBadge value={n.status} />
-                <span className="font-mono text-zinc-300">{n.agent}</span>
-                <span className="text-zinc-600 truncate">{n.reason ?? ""}</span>
-              </summary>
-              {n.output && (
-                <pre className="mt-2 ml-2 text-[11px] text-zinc-500
-                  bg-zinc-950 rounded-lg p-3 overflow-x-auto scroll-slim">
-                  {JSON.stringify(n.output, null, 2)}</pre>)}
-            </details>))}
-        </div>)}
-    </div>);
+    <Card>
+      <CardContent sx={{ p: "18px 20px !important" }}>
+        <Box sx={{ display: "flex", alignItems: "center",
+          justifyContent: "space-between", mb: 2.5 }}>
+          <Typography variant="subtitle2" sx={{ fontWeight: 700,
+            fontSize: 13 }}>Agent investigation graph</Typography>
+          {run && <StatusChip value={run.status} />}
+        </Box>
+        <Box sx={{ display: "flex", alignItems: "stretch", gap: 0,
+          overflowX: "auto", pb: 1 }}>
+          {NODE_ORDER.map((nid, idx) => {
+            const r = byNode.get(nid);
+            const done = completed.has(nid);
+            const bad = failed.has(nid);
+            const active = r && !done && !bad &&
+              run?.status === "running";
+            const border = done ? "rgba(52,211,153,0.5)"
+              : bad ? "rgba(248,113,113,0.5)"
+              : active ? "rgba(56,189,248,0.6)"
+              : "rgba(148,163,184,0.15)";
+            const bg = done ? "rgba(52,211,153,0.08)"
+              : bad ? "rgba(248,113,113,0.08)"
+              : active ? "rgba(56,189,248,0.08)"
+              : "rgba(148,163,184,0.04)";
+            return (
+              <Box key={nid} sx={{ display: "flex", alignItems: "center",
+                flexShrink: 0 }}>
+                <Box sx={{
+                  width: 118, borderRadius: "10px", border: `1px solid
+                    ${border}`, bgcolor: bg, px: 1.25, py: 1.25,
+                  textAlign: "center",
+                }}>
+                  <Typography sx={{ fontSize: 10, fontWeight: 700,
+                    letterSpacing: 0.6, textTransform: "uppercase",
+                    color: done ? "#34D399" : bad ? "#F87171"
+                      : active ? "#7DD3FC" : "#64748B" }}>
+                    {NODE_LABEL[nid]}</Typography>
+                  <Typography sx={{ fontSize: 9.5, mt: 0.25,
+                    color: done ? "rgba(52,211,153,0.7)"
+                      : bad ? "#F87171"
+                      : active ? "rgba(125,211,252,0.8)"
+                      : "#475569", lineHeight: 1.3 }}>
+                    {done ? "complete" : bad ? "failed"
+                      : active ? "running…" : "waiting"}</Typography>
+                </Box>
+                {idx < NODE_ORDER.length - 1 && (
+                  <Box sx={{ width: 18, height: 2,
+                    bgcolor: done ? "rgba(52,211,153,0.5)"
+                      : "rgba(148,163,184,0.15)" }} />)}
+              </Box>);
+          })}
+        </Box>
+        {results.length > 0 && (
+          <Box sx={{ mt: 2.5, display: "flex", flexDirection: "column",
+            gap: 0.75 }}>
+            {results.map((n) => (
+              <Accordion key={n.node} disableGutters elevation={0}
+                sx={{ bgcolor: "rgba(148,163,184,0.04)",
+                  border: "1px solid rgba(148,163,184,0.10)",
+                  borderRadius: "8px !important", "&:before": { display:
+                    "none" } }}>
+                <AccordionSummary expandIcon={
+                  <ExpandMoreOutlined sx={{ fontSize: 16 }} />}
+                  sx={{ minHeight: 38, "& .MuiAccordionSummary-content":
+                    { my: 0.5 } }}>
+                  <Box sx={{ display: "flex", alignItems: "center",
+                    gap: 1.25, width: "100%" }}>
+                    <StatusChip value={n.status} />
+                    <Typography sx={{ fontFamily: "monospace",
+                      fontSize: 12, fontWeight: 600,
+                      minWidth: 110 }}>{n.agent}</Typography>
+                    <Typography variant="caption"
+                      color="text.secondary" sx={{ flex: 1,
+                        overflow: "hidden", textOverflow: "ellipsis",
+                        whiteSpace: "nowrap" }}>
+                      {NODE_DESC[n.node] ?? n.reason ?? ""}</Typography>
+                  </Box>
+                </AccordionSummary>
+                {n.output && (
+                  <AccordionDetails sx={{ pt: 0 }}>
+                    <Box component="pre" sx={{
+                      fontFamily: "'JetBrains Mono', monospace",
+                      fontSize: 11, color: "#94A3B8", m: 0,
+                      overflowX: "auto",
+                      bgcolor: "#0A0D13", borderRadius: "6px",
+                      p: 1.5,
+                    }}>
+                      {JSON.stringify(n.output, null, 2)}
+                    </Box>
+                  </AccordionDetails>)}
+              </Accordion>))}
+          </Box>)}
+      </CardContent>
+    </Card>);
 }
 
 function Detail({ id }: { id: string }) {
+  const router = useRouter();
   const [inc, setInc] = useState<Incident | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [evals, setEvals] = useState<EvalResult[]>([]);
   const [activeRun, setActiveRun] = useState<string | null>(null);
   const [compare, setCompare] = useState<EvalCompare | null>(null);
   const [err, setErr] = useState("");
+  const [rerunBusy, setRerunBusy] = useState(false);
 
   const load = useCallback(() => {
     api.incident(id).then(setInc).catch((e) => setErr(String(e)));
@@ -95,6 +153,26 @@ function Detail({ id }: { id: string }) {
       setRuns(rs);
       setActiveRun((cur) => cur ?? rs[0]?.id ?? null);
     }).catch(() => {});
+  }, [id]);
+
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const t = setInterval(() => {
+      api.runs(id).then((rs) => {
+        setRuns(rs);
+        if (rs.some((r) => ["queued", "running"].includes(r.status))) {
+          load();
+          api.evals().then((es) => {
+            const mine = new Set(rs.map((r) => r.id));
+            setEvals(es.filter((e) => mine.has(e.run_id)));
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    }, 2000);
+    return () => clearInterval(t);
+  }, [id, load]);
+
+  useEffect(() => {
     api.evals().then((es) => {
       api.runs(id).then((rs) => {
         const mine = new Set(rs.map((r) => r.id));
@@ -103,27 +181,15 @@ function Detail({ id }: { id: string }) {
     }).catch(() => {});
   }, [id]);
 
-  useEffect(() => {
-    load();
-    const t = setInterval(() => {
-      api.runs(id).then((rs) => {
-        setRuns(rs);
-        if (rs.some((r) => ["queued", "running"].includes(r.status))) load();
-      }).catch(() => {});
-    }, 2000);
-    return () => clearInterval(t);
-  }, [id, load]);
-
-  if (err) return <p className="text-red-400">{err}</p>;
+  if (err) return <Alert severity="error">{err}</Alert>;
   if (!inc) return (
-    <div className="flex items-center gap-3 text-zinc-500 text-sm py-20
-      justify-center">
-      <span className="w-2 h-2 rounded-full bg-indigo-400 pulse-dot" />
-      loading incident…
-    </div>);
+    <Box sx={{ display: "flex", alignItems: "center", gap: 1.5,
+      color: "text.secondary", py: 8, justifyContent: "center" }}>
+      <CircularProgress size={18} /> loading incident…</Box>);
 
   const latest = runs[0];
-  const sev = inc.severity;
+  const running = runs.some((r) =>
+    ["queued", "running"].includes(r.status));
 
   const downloadPostmortem = async () => {
     if (!latest) return;
@@ -144,122 +210,181 @@ function Detail({ id }: { id: string }) {
     } catch { setCompare(null); }
   };
 
+  const rerun = async () => {
+    setRerunBusy(true);
+    try { await api.runs(id); } catch {}
+    try {
+      await fetch(`${process.env.NEXT_PUBLIC_API_URL ?? ""}` +
+        `/v1/incidents/${id}/runs`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${
+          localStorage.getItem("icp_api_key")}` },
+      });
+      load();
+    } catch {}
+    setRerunBusy(false);
+  };
+
   return (
-    <div className="space-y-6">
-      <div>
-        <a href="/" className="text-sm text-zinc-500 hover:text-zinc-300
-          transition">← all incidents</a>
-        <div className="flex items-center gap-3 mt-3 flex-wrap">
-          <h1 className="text-2xl font-semibold tracking-tight
-            text-zinc-100">{inc.title}</h1>
-          <StatusBadge value={inc.status} />
-          {inc.verdict &&
-            <StatusBadge value={inc.verdict === "ESCALATE"
-              ? "escalated" : inc.verdict} />}
-        </div>
-        <div className="flex items-center gap-4 mt-2 text-sm
-          text-zinc-500 flex-wrap">
-          <span className="font-mono text-xs bg-zinc-900 border
-            border-zinc-800 rounded-md px-2 py-0.5 text-zinc-400">
-            {inc.service}</span>
-          <span className={`text-xs font-semibold ${sev === "SEV-1"
-            ? "text-red-400" : sev === "SEV-2" ? "text-orange-400"
-            : sev === "SEV-3" ? "text-amber-300" : "text-zinc-400"}`}>
-            {sev}</span>
-          <span>{inc.description}</span>
-          <span className="text-xs text-zinc-600">
-            opened {new Date(inc.created_at * 1000).toLocaleString()}</span>
-        </div>
-      </div>
+    <Box sx={{ display: "flex", flexDirection: "column", gap: 2.5 }}>
+      <Button startIcon={<ArrowBackOutlined sx={{ fontSize: 16 }} />}
+        onClick={() => router.push("/incidents")} size="small"
+        sx={{ alignSelf: "flex-start" }}>All incidents</Button>
 
-      <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
-        <div className="xl:col-span-3 space-y-6">
-          <GraphPipeline run={latest} />
+      <Card>
+        <CardContent sx={{ p: "20px 24px !important" }}>
+          <Box sx={{ display: "flex", alignItems: "flex-start",
+            justifyContent: "space-between", gap: 2, flexWrap: "wrap" }}>
+            <Box>
+              <Box sx={{ display: "flex", alignItems: "center",
+                gap: 1.5, flexWrap: "wrap" }}>
+                <Typography variant="h5">{inc.title}</Typography>
+                <StatusChip value={inc.status} />
+                {inc.verdict && <StatusChip value={inc.verdict} />}
+              </Box>
+              <Stack direction="row" spacing={1.5} sx={{ mt: 1.25,
+                alignItems: "center", flexWrap: "wrap", rowGap: 0.5 }}>
+                <Chip size="small" label={inc.service}
+                  sx={{ fontFamily: "monospace", fontSize: 11.5 }}
+                  variant="outlined" />
+                <SevChip sev={inc.severity} />
+                <Typography variant="caption" color="text.secondary">
+                  opened {new Date(inc.created_at * 1000)
+                    .toLocaleString("en-GB", { hour12: false })}
+                  {" · "}by {inc.created_by}</Typography>
+              </Stack>
+              {inc.description && (
+                <Typography variant="body2" color="text.secondary"
+                  sx={{ mt: 1.25, maxWidth: 720 }}>{inc.description}
+                </Typography>)}
+            </Box>
+            <Stack direction="row" spacing={1} sx={{ flexShrink: 0 }}>
+              {latest && (
+                <Tooltip title="Download markdown postmortem">
+                  <IconButton size="small" onClick={downloadPostmortem}
+                    sx={{ border: "1px solid rgba(148,163,184,0.2)" }}>
+                    <DownloadOutlined sx={{ fontSize: 17 }} />
+                  </IconButton>
+                </Tooltip>)}
+              <Button size="small" variant="contained"
+                startIcon={rerunBusy
+                  ? <CircularProgress size={13} />
+                  : <PlayArrowOutlined sx={{ fontSize: 16 }} />}
+                onClick={rerun} disabled={rerunBusy || running}>
+                {running ? "Running…" : "Re-run graph"}</Button>
+            </Stack>
+          </Box>
+        </CardContent>
+      </Card>
 
-          {latest && (
-            <div className="bg-zinc-900/70 border border-zinc-800/80
-              rounded-2xl p-5">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-medium text-zinc-300">
-                    Latest run</h3>
-                  <span className="font-mono text-xs text-zinc-600">
-                    {latest.id}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <StatusBadge value={latest.status} />
-                  <button onClick={downloadPostmortem}
-                    className="text-xs px-3 py-1.5 bg-zinc-800
-                      hover:bg-zinc-700 border border-zinc-700/60
-                      rounded-lg text-zinc-300 transition">
-                    Postmortem ↓</button>
-                </div>
-              </div>
-              {latest.error &&
-                <p className="text-xs text-red-400 font-mono">
-                  {latest.error}</p>}
-            </div>)}
-        </div>
+      <Grid container spacing={2.5}>
+        <Grid size={{ xs: 12, lg: 7 }}>
+          <Box sx={{ display: "flex", flexDirection: "column",
+            gap: 2.5 }}>
+            <GraphPipeline run={latest} />
 
-        <div className="xl:col-span-2 space-y-6">
-          <div>
-            <h2 className="text-sm font-medium text-zinc-300 mb-3">
-              Live event stream</h2>
-            {activeRun
-              ? <EventStream runId={activeRun} />
-              : <div className="bg-zinc-900/60 border border-zinc-800/80
-                  rounded-2xl p-6 text-sm text-zinc-600 text-center">
-                  no run selected</div>}
-          </div>
+            <Card>
+              <CardContent sx={{ p: "16px 18px !important" }}>
+                <Box sx={{ display: "flex", alignItems: "center",
+                  justifyContent: "space-between", mb: 1.5 }}>
+                  <Typography variant="subtitle2" sx={{ fontWeight: 700,
+                    fontSize: 13 }}>Eval gate</Typography>
+                  {runs.length >= 2 && (
+                    <Button size="small" variant="outlined"
+                      onClick={runCompare} sx={{ fontSize: 11.5 }}>
+                      Compare runs</Button>)}
+                </Box>
+                {evals.length === 0 && (
+                  <Typography variant="caption" color="text.secondary">
+                    Evaluations appear after a run completes</Typography>)}
+                <Box sx={{ display: "flex", flexDirection: "column",
+                  gap: 1 }}>
+                  {evals.map((e) => (
+                    <Box key={e.id} sx={{ display: "flex",
+                      alignItems: "center", gap: 1.25 }}>
+                      <StatusChip value={e.verdict} />
+                      <Typography variant="body2" sx={{
+                        fontVariantNumeric: "tabular-nums",
+                        fontWeight: 600 }}>
+                        {Math.round(e.pass_rate * 100)}%</Typography>
+                      <Typography variant="caption"
+                        color="text.secondary" sx={{ fontFamily:
+                          "monospace" }}>{e.dataset}</Typography>
+                      <Typography variant="caption"
+                        color="text.secondary" sx={{ ml: "auto",
+                          fontFamily: "monospace" }}>
+                        {new Date(e.created_at * 1000)
+                          .toLocaleTimeString("en-GB",
+                            { hour12: false })}</Typography>
+                    </Box>))}
+                </Box>
+                {compare && compare.status === "completed" && (
+                  <Box sx={{ mt: 2, pt: 1.5, borderTop:
+                    "1px solid rgba(148,163,184,0.12)" }}>
+                    <Box sx={{ display: "flex", alignItems: "center",
+                      gap: 1, mb: 1 }}>
+                      <StatusChip value={compare.verdict ?? ""} />
+                      <Typography variant="caption"
+                        color="text.secondary">
+                        mean Δ {compare.mean_delta} ·
+                        +{compare.improvements}/−{compare.regressions}
+                      </Typography>
+                    </Box>
+                    {compare.case_deltas?.filter((d) =>
+                      d.delta !== 0).map((d) => (
+                      <Box key={d.case} sx={{ display: "flex",
+                        justifyContent: "space-between",
+                        fontFamily: "monospace", fontSize: 11,
+                        color: "#64748B", py: 0.25 }}>
+                        <span>{d.case}</span>
+                        <span>{d.baseline} → {d.candidate}</span>
+                      </Box>))}
+                  </Box>)}
+              </CardContent>
+            </Card>
 
-          <div className="bg-zinc-900/70 border border-zinc-800/80
-            rounded-2xl p-5">
-            <h3 className="text-sm font-medium text-zinc-300 mb-3">
-              Eval gate</h3>
-            {evals.length === 0 &&
-              <p className="text-xs text-zinc-600">
-                evaluations appear after a run completes</p>}
-            <div className="space-y-2">
-              {evals.map((e) => (
-                <div key={e.id} className="flex items-center gap-3 text-sm">
-                  <StatusBadge value={e.verdict} />
-                  <span className="text-zinc-300 tabular-nums">
-                    {Math.round(e.pass_rate * 100)}%</span>
-                  <span className="text-zinc-600 text-xs font-mono">
-                    {e.dataset}</span>
-                </div>))}
-            </div>
-            {runs.length >= 2 && (
-              <button onClick={runCompare}
-                className="mt-3 text-xs px-3 py-1.5 bg-zinc-800
-                  hover:bg-zinc-700 border border-zinc-700/60 rounded-lg
-                  text-zinc-300 transition">
-                Compare latest two runs</button>)}
-            {compare && compare.status === "completed" && (
-              <div className="mt-3 text-xs space-y-1.5 pt-3
-                border-t border-zinc-800">
-                <div className="flex items-center gap-2">
-                  <StatusBadge value={compare.verdict ?? ""} />
-                  <span className="text-zinc-400">
-                    mean Δ {compare.mean_delta}
-                    {" · "}+{compare.improvements}/−{compare.regressions}
-                  </span>
-                </div>
-                {compare.case_deltas?.filter((d) => d.delta !== 0)
-                  .map((d) => (
-                    <div key={d.case}
-                      className="font-mono text-zinc-500 flex
-                        justify-between">
-                      <span>{d.case}</span>
-                      <span>{d.baseline} → {d.candidate}</span>
-                    </div>))}
-              </div>)}
-          </div>
+            <Comments incidentId={id} />
+          </Box>
+        </Grid>
 
-          <Comments incidentId={id} />
-        </div>
-      </div>
-    </div>);
+        <Grid size={{ xs: 12, lg: 5 }}>
+          <Box sx={{ position: "sticky", top: 72,
+            display: "flex", flexDirection: "column", gap: 2.5 }}>
+            <Box>
+              <Typography variant="subtitle2" sx={{ fontWeight: 700,
+                fontSize: 13, mb: 1 }}>Live event stream</Typography>
+              {activeRun
+                ? <EventStream runId={activeRun} />
+                : <Card><CardContent sx={{ py: 5, textAlign: "center" }}>
+                    <Typography variant="caption"
+                      color="text.secondary">
+                      no run selected</Typography></CardContent></Card>}
+            </Box>
+            {runs.length > 1 && (
+              <Card>
+                <CardContent sx={{ p: "14px 16px !important" }}>
+                  <Typography variant="subtitle2" sx={{ fontWeight: 700,
+                    fontSize: 12.5, mb: 1 }}>Run history</Typography>
+                  {runs.map((r, i) => (
+                    <Box key={r.id} sx={{ display: "flex",
+                      alignItems: "center", gap: 1, py: 0.6,
+                      cursor: "pointer",
+                      "&:hover": { bgcolor: "rgba(148,163,184,0.05)" } }}
+                      onClick={() => setActiveRun(r.id)}>
+                      <StatusChip value={r.status} />
+                      <Typography variant="caption"
+                        sx={{ fontFamily: "monospace", fontSize: 11 }}>
+                        {r.id}</Typography>
+                      {i === 0 && <Chip size="small" label="latest"
+                        sx={{ fontSize: 9.5, height: 16,
+                          ml: "auto" }} />}
+                    </Box>))}
+                </CardContent>
+              </Card>)}
+          </Box>
+        </Grid>
+      </Grid>
+    </Box>);
 }
 
 export default function Page({ params }: { params: Promise<{ id: string }> }) {

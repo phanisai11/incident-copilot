@@ -70,13 +70,18 @@ path routing + Secrets Manager. See `infra/README.md`.
 | `GET /v1/runs/{id}/compare?with_run=` | cross-run eval diff |
 | `GET /v1/runs/{id}/postmortem.md` | markdown postmortem export |
 | `GET/POST /v1/incidents/{id}/comments` | incident timeline |
+| `GET /v1/telemetry` · `WS /v1/ws/telemetry` | synthetic metrics stream (1 Hz) |
+| `POST /v1/simulate` | inject synthetic incident (operator) |
 | `GET /v1/audit` | audit trail (operator+) |
 | `GET/POST/DELETE /v1/keys` | API key management (admin) |
 | `GET /healthz` | health |
 
 **Cross-cutting:** `X-Request-ID` on every response; per-key sliding-window
 rate limit (`RATE_LIMIT_PER_MIN`, default 240) → 429 + Retry-After;
-append-only audit log on every mutation; HMAC-signed escalation webhook
+append-only audit log on every mutation; HMAC-signed escalation webhook;
+synthetic telemetry generator (`telemetry.py`) emits plausible per-service
+rps/error-rate/p99 series — open incidents elevate their service's error
+rate by severity, so live charts and agent verdicts tell one story
 (`WEBHOOK_URL`/`WEBHOOK_SECRET`, Slack-compatible payload).
 
 Roles: viewer = read, operator = run/comment, admin = keys + audit.
